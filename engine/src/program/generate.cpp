@@ -130,7 +130,7 @@
 #include "strata/core/dflash2.hpp"
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #define STRATA_DRAFT_WORKER 1
-#include "draft_worker.hpp"
+#include "strata/core/draft_worker.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #endif
 #include "strata/core/r9700_q4_draft.hpp"

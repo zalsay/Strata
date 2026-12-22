@@ -2,7 +2,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/draft_gguf.hpp"
 #include "strata/kernels/iq_kernels.hpp"
-#include "../../src/program/draft_worker.hpp"
+#include "strata/core/draft_worker.hpp"
 
 using namespace strata::draft_ipc;
 

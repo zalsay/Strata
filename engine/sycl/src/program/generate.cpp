@@ -88,6 +88,9 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/dflash2.hpp"
+#if defined(__linux__)
+#include "strata/core/draft_worker.hpp"
+#endif
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
 namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
@@ -8598,6 +8601,19 @@ int main(int argc, char **argv) try {
             return 1;
         }
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+#if defined(__linux__)
+        strata::draft_ipc::Client remote;
+        const char* draft_adapt_env = std::getenv("STRATA_DRAFT_WORKER_ADAPT");
+        const bool adaptive_drafts = draft_adapt_env && std::strcmp(draft_adapt_env, "1") == 0;
+        const char* hip_socket = std::getenv("STRATA_REVERSE_SOCKET");
+        if (hip_socket) {
+            if (!use_df2 || !o.draft_tap_block || o.spec != 8 ||
+                g.n_embd != strata::draft_ipc::hidden ||
+                df2.tap_layers() != std::vector<int>(strata::draft_ipc::layers.begin(), strata::draft_ipc::layers.end()))
+                throw std::runtime_error("HIP draft worker needs Q4 Lite with DFlash2 block-input taps and --spec 8");
+            remote.configure(hip_socket, strata::draft_ipc::identify(o.native_preset, o.draft_model, df2_vocab_file));
+        }
+#endif
         if (use_df2) {   // DFlash2 in the serve loop: one card, one request at a time; no MTP to draft instead, so anything it cannot do ends the start
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
@@ -8618,6 +8634,13 @@ int main(int argc, char **argv) try {
                 static const bool timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                 if (skip) return true;
                 const Clock::time_point t = Clock::now();
+#if defined(__linux__)
+                if (remote.active()) {
+                    remote.capture(taps, rows, pos0);
+                    if (!remote.active()) e = "lost remote prompt taps";
+                    return remote.active();
+                }
+#endif
                 const bool ok = df2.context(taps, rows, pos0, e);
                 if (timing) std::fprintf(stderr, "strata serve: DFlash2: prompt context update, %lld rows at %lld, %.1f ms\n", (long long) rows, (long long) pos0, std::chrono::duration<double, std::milli>(Clock::now() - t).count());
                 return ok;
@@ -12235,10 +12258,27 @@ int main(int argc, char **argv) try {
             strata::workload_trace::set_context(0, n, -1);
             strata::workload_trace::Scope request_trace("request", nullptr, n);
             if (use_mtp) mtp.set_prompt_len(n);
-            if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
+#if defined(__linux__)
+            strata::draft_ipc::Client::Request remote_request{remote};
+            const bool hip_draft = hip_socket && ::access(hip_socket, F_OK) == 0;
+#else
+            constexpr bool hip_draft = false;
+#endif
+            if (use_df2) {   // choose the drafter only at request boundaries
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+#if defined(__linux__)
+                if (hip_draft) {
+                    remote.begin(idv, reread_to > 0 ? 0 : resume, int(o.max_context), S_mtp - 1, stop_req);
+                    if (!remote.active()) {
+                        std::printf("ERR HIP worker handshake failed\n");
+                        return 1;
+                    }
+                } else
+#endif
+                {
+                    df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                }
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -12456,6 +12496,12 @@ int main(int argc, char **argv) try {
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
                     if (use_df2) {
+#if defined(__linux__)
+                        if (hip_draft) {
+                            remote.capture(ver.tap_dev(), T, q);
+                            if (!remote.active()) { e = "lost remote verifier taps"; return false; }
+                        } else
+#endif
                         if (!df2.context(ver.tap_dev(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
@@ -13811,7 +13857,7 @@ int main(int argc, char **argv) try {
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
             auto defer_df2 = [&](int a_) -> bool {
-                if (!use_df2 || o.suffix_draft <= 0 || df2_skip_min <= 0) return false;
+                if (hip_draft || !use_df2 || o.suffix_draft <= 0 || df2_skip_min <= 0) return false;
                 const int ks = sfx.propose(S - 1, sbuf.data());
                 if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
@@ -13821,6 +13867,14 @@ int main(int argc, char **argv) try {
             auto draft_df2 = [&](int a_) -> bool {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
+#if defined(__linux__)
+                if (hip_draft) {
+                    if (!remote.propose(p + a_ + 1, outv[(size_t) a_], dd, pp) || remote.failed()) {
+                        err = "HIP worker proposal failed";
+                        return false;
+                    }
+                } else
+#endif
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 return true;
@@ -13883,6 +13937,11 @@ int main(int argc, char **argv) try {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
+#if defined(__linux__)
+                const int before_adapt = T;
+                const bool adapt_width = adaptive_drafts && use_df2 && !first_window && !from_sfx && !chain_n;
+                if (adapt_width) T = remote_request.limit(T);
+#endif
                 const int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -14014,6 +14073,14 @@ int main(int argc, char **argv) try {
                     }
                 }
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+#if defined(__linux__)
+                if (adapt_width) remote_request.observe(T - 1, a);
+                if (hip_draft) {
+                    remote.verified(T, a + 1, std::chrono::duration<double, std::milli>(tw1 - tw0).count(),
+                                    adapt_width ? before_adapt - T : 0);
+                    remote.capture(ver.tap_dev(), a + 1, p, window.data());
+                } else
+#endif
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
                 draft_offered += T - 1;
                 draft_accepted += a;
@@ -14069,7 +14136,7 @@ int main(int argc, char **argv) try {
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
                 // The request ends here, so no draft follows and the window's committed rows would never reach the drafter's ring or its log: every turn would
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
-                if (use_df2 && (eos || produced_n >= max_new)) {
+                if (use_df2 && !hip_draft && (eos || produced_n >= max_new)) {
                     const Clock::time_point tctx = Clock::now();
                     if (!df2.context(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     static const bool ctx_timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
@@ -14105,6 +14172,9 @@ int main(int argc, char **argv) try {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+#if defined(__linux__)
+            remote_request.completed = std::strcmp(finish, "cancel") != 0;
+#endif
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             decode_trace.finish();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it

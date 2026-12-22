@@ -1,15 +1,18 @@
 #pragma once
 
 #include "strata/core/draft_ipc.hpp"
+#if defined(STRATA_USE_HIP)
 #include <cuda_runtime.h>
+#else
+#include <dpct/dpct.hpp>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 
 namespace strata::draft_ipc {
-// One per single-slot HIP engine. Keep just the live lineage's trailing FP32 taps.
-// The native HIP drafter maintains its own compact log and remains usable on any cache miss.
+// One per single-slot verifier. Keep only the live lineage's trailing FP32 taps.
 class Client {
     Fd socket_;
     Mapping shared_;
@@ -181,8 +184,13 @@ public:
         while (n > 0) {
             int slot = end_ % window;
             int chunk = std::min<int64_t>(n, window - slot);
-            if (cudaMemcpy(history_.data() + size_t(slot) * width, device, chunk * row_bytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+            float* dest = history_.data() + size_t(slot) * width;
+#if defined(STRATA_USE_HIP)
+            const bool failed = cudaMemcpy(dest, device, chunk * row_bytes, cudaMemcpyDeviceToHost) != cudaSuccess;
+#else
+            const bool failed = DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(dest, device, chunk * row_bytes).wait_and_throw());
+#endif
+            if (failed) {
                 fail("tap copy failed, switching to ordinary decode");
                 return;
             }
