@@ -364,12 +364,20 @@ class SplitEngine:
 
     # ---- the request
     def wants_handover(self, ids) -> tuple[bool, int]:
-        """(hand the prompt to the prefill engine?, the tokens the decode engine would read itself)."""
+        """Return whether to hand over and the estimated number of tokens to prefill."""
         n = len(ids)
         if n < 2:
             return False, 0
-        need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
-        return need >= max(1, self.min_tokens) and self.prefill.alive(), need
+        threshold = max(1, self.min_tokens)
+        # SAVE keeps only the deepest checkpoint. A summary can rewind well past
+        # it even though nearly all the shorter prompt matches the old text.
+        # Compare prompt lengths so a long answer alone never triggers a rewind.
+        previous_prompt = (self.decode.last or {}).get("prompt_tokens", 0)
+        if previous_prompt - n >= threshold:
+            need = n - 1
+        else:
+            need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
+        return need >= threshold and self.prefill.alive(), need
 
     def _wait(self, fn):
         """Run a blocking engine call on a thread; yields None as a keep-alive while it runs.  -> its result."""

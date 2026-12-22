@@ -239,6 +239,21 @@ class Handover(unittest.TestCase):
         self.run_one(ids + out + list(range(9000, 9400)))
         self.assertEqual(len(self.p.log), 2)
 
+    def test_compaction_rewinds_before_the_restored_checkpoint(self):
+        ids = list(range(500))
+        self.run_one(ids)
+        summary = ids[:300] + [9001, 9002]
+        self.run_one(summary)
+        self.assertEqual(self.p.log, [("prefill", 500), ("prefill", 302)])
+        self.assertEqual(self.d.log[-1], ("generate", 302, 301))
+
+    def test_small_edits_and_short_summaries_stay_on_decode(self):
+        ids = list(range(500))
+        self.run_one(ids)
+        self.run_one(ids[:470] + [9001, 9002])
+        self.run_one(ids[:50] + [9003])
+        self.assertEqual(self.p.log, [("prefill", 500)])
+
     def test_pictures_go_to_the_decode_engine(self):
         list(self.e.generate(list(range(500)), 3, {}, self.cancel, embeddings="/tmp/x"))
         self.assertEqual(self.p.log, [])

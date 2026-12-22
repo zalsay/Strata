@@ -195,8 +195,9 @@ hand-over (0.4 s at 8K and 0.7 s at 32K on this box). We have not measured such 
 
 ## How it works
 
-1. The server sees a request with at least `min_prompt_tokens` new tokens for the decode engine (it tracks what the decode
-   engine's session holds).
+1. The server estimates how many tokens the decode engine would read and compares that count with `min_prompt_tokens`.
+   If the prompt shrinks by at least that many tokens, as it can during context compaction, the server budgets the full
+   prefill again. The saved session keeps only the deepest checkpoint, so matching text alone cannot guarantee a rewind.
 2. It sends the prompt to the prefill engine as `GEN 0 prefill=1 <ids>`. The engine reads the prompt as a request would, in
    the same chunks, with the same checkpoints, up to the place where the first answer window starts, and stops. Its session
    then holds all but the last prompt token. That is exactly the state a following turn resumes from, so the decode engine
