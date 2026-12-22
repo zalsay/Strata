@@ -245,6 +245,7 @@ class SplitEngine:
         d["pipeline"] = pipeline
         d["mirror_min_tokens"] = mirror_min_tokens
         d["mirrored"] = 0
+        d["replay"] = None
         d["mirror_thread"] = None
         d["mirror_closing"] = False
         d["say"] = say
@@ -353,6 +354,7 @@ class SplitEngine:
     def restart(self, tries: int = 3):
         self._join_mirror()
         self.mirrored = 0
+        self.replay = None
         errors = {}
         for name, e in (("decode", self.decode), ("prefill", self.prefill)):      # one at a time: the arena fills once
             if e.alive():
@@ -370,6 +372,7 @@ class SplitEngine:
     def unload(self):
         self._join_mirror()
         self.mirrored = 0
+        self.replay = None
         for e in (self.prefill, self.decode):
             e.unload()
         self.__dict__["held"] = []
@@ -379,6 +382,7 @@ class SplitEngine:
             self.mirror_closing = True
         self._join_mirror()
         self.mirrored = 0
+        self.replay = None
         err = None
         for e in (self.prefill, self.decode):
             try:
@@ -667,10 +671,14 @@ class SplitEngine:
             self.heal()
         base = self.mirrored
         self.mirrored = 0
+        self.replay = None
+        replay = getattr(cancel, "_strata_replay", None)
         if base and (embeddings is not None or not self.prefill.alive() or
                      len(ids) <= base or ids[:base] != self.held):
             base = 0
         if base:
+            if replay is not None and replay.correction:
+                self.say(f"[PD] replay {replay.correction}: exact mirror {base}, {len(ids) - base} new tokens")
             use = len(ids) - 1 - base >= self.mirror_min_tokens
         else:
             use = embeddings is None and self.wants_handover(ids)[0]
@@ -728,6 +736,8 @@ class SplitEngine:
                 elif self.mirror_min_tokens:
                     st["last"] = None
                 if sync:
+                    if replay is not None and replay.capture(ids, produced):
+                        self.replay = replay
                     self._start_mirror(base)
 
     def _account(self, ids, rec: dict) -> None:

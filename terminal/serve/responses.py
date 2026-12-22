@@ -31,8 +31,10 @@ import json
 import re
 import threading
 import time
+from typing import NamedTuple
 import uuid
 
+from serve import qwen4_dialect
 from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
@@ -187,6 +189,137 @@ def _agent_message(item, param) -> str:
     author = item.get("author") if isinstance(item.get("author"), str) and item.get("author") else "another agent"
     recipient = item.get("recipient") if isinstance(item.get("recipient"), str) and item.get("recipient") else "this agent"
     return f"Message from {author} to {recipient}:\n{body}"
+
+
+class _MovedCall(NamedTuple):
+    position: int
+    reasoning: str
+    text: str
+    call_id: str
+    name: str
+    arguments: str
+
+
+class MirrorReplay:
+    """One Qwen4 Responses turn. Match the template's history, then feed the split
+    engine the ids it actually generated. Never change the prompt encoder's cache."""
+
+    def __init__(self, client=None):
+        self.client = client
+        self.canonical = self.ids = self.generated = None
+        self.input_count = 0
+        self.moves = ()
+        self.correction = None
+        self.trailing = None
+        self.complete = False
+
+    def capture(self, ids, produced):
+        # The split engine owns the FIFO here. Exclude partial generations,
+        # additional passes with a changed prompt, and non-turn stops.
+        if ids != self.ids or not produced or produced[-1] != qwen4_dialect.EOS_IDS[0]:
+            return False
+        self.generated = produced
+        return True
+
+    def finish(self, reasoning, content, calls, text_before_call):
+        # The HTTP parser may still have a final event after the FIFO is released.
+        if self.generated is None:
+            return
+        if len(calls) == 1 and content and not text_before_call:
+            call = calls[0]
+            self.trailing = _MovedCall(self.input_count, reasoning, content, call.id, call.name,
+                                       json.dumps(call.arguments, sort_keys=True))
+        self.complete = True
+
+    @staticmethod
+    def _matches_move(items, move):
+        # Magpie's joinToolRuns puts the text of a call-then-text reply before
+        # the call. Require that exact exchange, including the server's call id.
+        pos = move.position
+        if move.reasoning:
+            if (pos >= len(items) or items[pos].get("type") != "reasoning" or
+                    _reasoning_text(items[pos], "input") != move.reasoning):
+                return False
+            pos += 1
+        if pos + 3 > len(items):
+            return False
+        message, call, result = items[pos:pos + 3]
+        if (message.get("type") != "message" or message.get("role") != "assistant" or
+                _content(message.get("content"), "input") != move.text or
+                call.get("type") != "function_call" or call.get("call_id") != move.call_id or
+                call.get("name") != move.name or call.get("namespace") or
+                result.get("type") != "function_call_output" or result.get("call_id") != move.call_id):
+            return False
+        args = call.get("arguments")
+        try:
+            parsed = json.loads(args) if isinstance(args, str) else args
+            return json.dumps(parsed, sort_keys=True) == move.arguments
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _spelling(tok, ids):
+        # Compare each stretch independently: spelling a literal with ordinary
+        # tokens must never turn it into a control token, or move a boundary.
+        parts = []
+        start = 0
+        for i, token in enumerate(ids):
+            if tok.token_types[token] in (3, 4):
+                parts.append((tok.decode(ids[start:i], errors="strict"), token))
+                start = i + 1
+        if start < len(ids):
+            parts.append((tok.decode(ids[start:], errors="strict"), None))
+        return parts
+
+    def _correction(self, tok, answer, items):
+        try:
+            if self._spelling(tok, answer) == self._spelling(tok, self.generated):
+                return "tokenization"
+            if self.trailing and self._matches_move(items, self.trailing):
+                raw = self.generated
+                start = raw.index(qwen4_dialect.TOOL_CALL_ID)
+                end = raw.index(qwen4_dialect.TOOL_CALL_END_ID, start) + 1
+                if (tok.decode(raw[end:-1], errors="strict") == self.trailing.text and
+                        raw[:start] + raw[end:-1] + raw[start:end] + raw[-1:] == answer):
+                    return "tool_order"
+        except (ValueError, IndexError, KeyError):
+            pass    # invalid UTF-8 or missing call delimiters: use the template
+        return None
+
+    def prepare(self, tok, ids, items, previous, limit):
+        self.canonical = self.ids = ids
+        self.input_count = 1 if isinstance(items, str) else len(items)
+        self.moves = ()
+        self.correction = None
+        if isinstance(items, str) or previous is None or not previous.complete or previous.client != self.client:
+            return ids
+        n = len(previous.canonical)
+        if ids[:n] != previous.canonical or not all(self._matches_move(items, m) for m in previous.moves):
+            return ids
+        try:
+            end = ids.index(qwen4_dialect.EOS_IDS[0], n) + 1
+        except ValueError:
+            return ids
+        answer = ids[n:end]
+        if answer != previous.generated:
+            self.correction = previous._correction(tok, answer, items)
+        if not self.correction and previous.ids is previous.canonical:
+            return ids
+        # Carry the mapping through later turns without chaining old requests.
+        # A different token count must never displace requested answer space.
+        # If this reply was edited, preserve only earlier verified turns.
+        prefix = previous.ids
+        if self.correction:
+            prefix = prefix + previous.generated
+            n = end
+        if len(prefix) > n and len(ids) + len(prefix) - n > limit:
+            self.correction = None
+            return ids
+        self.moves = previous.moves
+        if self.correction == "tool_order":
+            self.moves += (previous.trailing,)
+        self.ids = prefix + ids[n:]
+        return self.ids
 
 
 def input_messages(req: dict) -> list[dict]:

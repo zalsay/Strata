@@ -5,7 +5,9 @@ import tempfile
 import threading
 import unittest
 
-from serve import split as sp
+from serve import qwen4_dialect as qwen, split as sp
+from serve.frontend import ToolCall
+from serve.responses import MirrorReplay
 from serve.server import EngineDied, SessionRefused
 from serve.split import SplitConfigError, SplitEngine, check_cfg, common_prefix, role_cfg, split_spec
 
@@ -119,6 +121,87 @@ class Config(unittest.TestCase):
         self.assertEqual(common_prefix([1, 2, 3], [1, 2, 9, 4]), 2)
         self.assertEqual(common_prefix([], [1]), 0)
         self.assertEqual(common_prefix([1, 2], [1, 2]), 2)
+
+
+class ReplayTokenizer:
+    # Both the two ordinary bytes and the merged token spell "ab".
+    token_types = {**dict.fromkeys(range(257), 1), qwen.EOS_IDS[0]: 3, qwen.THINK_END_ID: 3,
+                   qwen.TOOL_CALL_ID: 3, qwen.TOOL_CALL_END_ID: 3}
+
+    @staticmethod
+    def decode(ids, errors):
+        words = {256: b"ab", qwen.TOOL_CALL_ID: b"<tool_call>", qwen.TOOL_CALL_END_ID: b"</tool_call>"}
+        return b"".join(words[t] if t in words else bytes([t]) for t in ids).decode(errors=errors)
+
+
+class Replay(unittest.TestCase):
+    prompt = [8, 9]
+    end = [qwen.EOS_IDS[0]]
+    tok = ReplayTokenizer()
+
+    def test_replayed_spelling_preserves_the_original_tokens_and_later_turns(self):
+        first = MirrorReplay()
+        first.prepare(self.tok, self.prompt, [], None, 100)
+        generated = [97, 98] + self.end
+        self.assertTrue(first.capture(self.prompt, generated))
+        history = self.prompt + [256] + self.end + [12]
+        second = MirrorReplay()
+        self.assertIs(second.prepare(self.tok, history, [], first, 100), history)  # still streaming
+        first.finish("", "ab", [], False)
+        self.assertIs(second.prepare(self.tok, history, [], first, len(history)), history)
+        self.assertIs(MirrorReplay("other").prepare(self.tok, history, [], first, 100), history)
+        actual = second.prepare(self.tok, history, [], first, 100)
+        self.assertEqual(actual, self.prompt + generated + [12])
+        self.assertEqual(second.correction, "tokenization")
+        self.assertTrue(second.capture(actual, [33] + self.end))
+        second.finish("", "!", [], False)
+        for next_answer in (33, 34):  # editing only the new turn keeps the earlier correction
+            tail = [next_answer] + self.end + [13]
+            third = MirrorReplay()
+            self.assertEqual(third.prepare(self.tok, history + tail, [], second, 100), actual + tail)
+            self.assertIsNone(third.correction)
+
+    def test_rejects_changed_history_partial_generations_and_literal_controls(self):
+        first = MirrorReplay()
+        first.prepare(self.tok, self.prompt, [], None, 100)
+        self.assertFalse(first.capture(self.prompt + [1], self.end))
+        self.assertFalse(first.capture(self.prompt, [97, 98]))
+        self.assertFalse(first.capture(self.prompt, [qwen.EOS_IDS[1]]))
+        self.assertTrue(first.capture(self.prompt, [qwen.THINK_END_ID, 97, 98] + self.end))
+        first.finish("", "ab", [], False)
+        for prefix in ([8, 7, qwen.THINK_END_ID, 256], [8, 9, qwen.THINK_END_ID, 97, 99],
+                       [8, 9, qwen.THINK_END_ID, 255], self.prompt + list(b"</think>ab")):
+            history = prefix + self.end + [20]
+            self.assertIs(MirrorReplay().prepare(self.tok, history, [], first, 100), history)
+
+    def test_only_the_emitted_call_and_trailing_text_can_be_reordered(self):
+        first = MirrorReplay()
+        first.prepare(self.tok, self.prompt, [], None, 100)
+        thought = [82, qwen.THINK_END_ID]
+        call = [qwen.TOOL_CALL_ID, 70, qwen.TOOL_CALL_END_ID]
+        tail = [qwen.TOOL_CALL_ID, 88, qwen.TOOL_CALL_END_ID]
+        generated = thought + call + tail + self.end
+        first.capture(self.prompt, generated)
+        text = "<tool_call>X</tool_call>"
+        first.finish("R", text, [ToolCall("F", {"n": 1}, id="c")], False)
+        items = [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "R"}]},
+                 {"type": "message", "role": "assistant", "content": text},
+                 {"type": "function_call", "call_id": "c", "name": "F", "arguments": '{"n":1}'},
+                 {"type": "function_call_output", "call_id": "c", "output": "ok"}]
+        history = self.prompt + thought + tail + call + self.end + [42]
+        second = MirrorReplay()
+        actual = second.prepare(self.tok, history, items, first, 100)
+        self.assertEqual(actual, self.prompt + generated + [42])
+        self.assertEqual(second.correction, "tool_order")
+        second.capture(actual, [33] + self.end)
+        second.finish("", "!", [], False)
+        later = history + [33] + self.end + [20]
+        for i, edit in [(0, {"content": []}), (1, {"content": "X"}), (2, {"name": "G"}),
+                        (2, {"arguments": '{"n":true}'}), (2, {"call_id": "d"}), (3, {"call_id": "d"})]:
+            changed = items.copy()
+            changed[i] = {**items[i], **edit}
+            self.assertIs(MirrorReplay().prepare(self.tok, history, changed, first, 100), history)
+            self.assertIs(MirrorReplay().prepare(self.tok, later, changed, second, 100), later)
 
 
 class FakeEngine:
@@ -341,6 +424,34 @@ class Handover(unittest.TestCase):
         self.assertEqual(self.e.stats["continuations"], 0)
         self.assertEqual(self.e.stats["mirror_last"]["base"], 0)
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_corrected_ids_resume_the_committed_mirror_and_cancel_drops_replay(self):
+        self.enable_mirror()
+        original = self.d.generate
+
+        def decode(ids, *args, **kwargs):
+            list(original(ids, *args, **kwargs))
+            self.d.session = ids + [97, 98]
+            yield from [97, 98, qwen.EOS_IDS[0]]
+
+        self.d.generate = decode
+        prompt = [10, 11]
+        first = self.cancel._strata_replay = MirrorReplay()
+        first.prepare(ReplayTokenizer, prompt, [], None, 100)
+        self.run_one(prompt)
+        first.finish("", "ab", [], False)
+        second = self.cancel._strata_replay = MirrorReplay()
+        history = prompt + [256, qwen.EOS_IDS[0]] + list(range(32))
+        ids = second.prepare(ReplayTokenizer, history, [], self.e.replay, 100)
+        self.run_one(ids)
+        self.assertEqual(self.e.last["split_mirror_base"], 4)
+        self.assertEqual(self.e.last["split_prefill_read"], 32)
+        self.assertEqual(self.d.log[-1], ("generate", len(ids), len(ids) - 1))
+        stream = self.e.generate(ids, 3, {}, self.cancel)
+        next(stream)
+        self.cancel.set()
+        stream.close()
+        self.assertIsNone(self.e.replay)
 
     def test_mirror_does_not_block_response_and_drains_before_next_request(self):
         self.enable_mirror()

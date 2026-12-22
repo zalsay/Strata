@@ -6871,6 +6871,10 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            replay = getattr(cancel, "_strata_replay", None)
+            if replay is not None:
+                limit = ctx - CTX_SLACK - max(1, max_new or 0)
+                ids = replay.prepare(self.tok, ids, req["input"], self.engine.replay, limit)
             room = ctx - CTX_SLACK - len(ids)
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
@@ -7206,13 +7210,19 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             reasoning, content, calls = [], [], []
+            replay = getattr(cancel, "_strata_replay", None)
+            text_before_call = False
             for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
                     (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
+                    text_before_call = bool(content)
                     calls.append(item[1].call)
                 elif item[0] == "done":
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    text, thought = "".join(content), "".join(reasoning)
+                    if replay is not None and item[1]["finish"] == "stop" and not cancel.is_set():
+                        replay.finish(thought, text, calls, text_before_call)
+                    self._remember_reasoning(ids, thinking, text, calls, thought.strip())
                 yield item
         finally:
             if counted:
@@ -10126,6 +10136,10 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            if (cancel is not None and svc.family == "qwen4" and getattr(svc.engine, "mirror_min_tokens", None)
+                    and getattr(svc.tok, "token_types", None) and not force and validator is None and not req.get("stop")
+                    and req.get("strata_prefix") is None and not images_of(messages)):
+                cancel._strata_replay = responses_api.MirrorReplay(getattr(cancel, "_strata_key", None))
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
