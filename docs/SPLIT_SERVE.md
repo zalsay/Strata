@@ -1,7 +1,8 @@
 # Split serving: read the prompt on one card, make the answer on another
 
-> **Status: opt-in, first version, same make of cards on one PC. Not recommended on two alike cards: measured slower than the layer
-> split on every workload we tried ([Measured](#measured)).** Nothing changes unless you turn it on. It needs two cards that can
+> **Status: opt-in, two cards on one PC.** This branch also supports [AMD prefill and Intel decode](#amd-prefill-and-intel-decode).
+> On two alike cards we measured slower results than the layer
+> split on every workload we tried ([Measured](#measured)). Nothing changes unless you turn it on. It needs two cards that can
 > each run the whole model, and it can only pay when one card is clearly better at reading prompts and another at making answers.
 
 The idea, the hand-made setup and the first measurements are by @MarcoTool in issue #4000: a router in front of two
@@ -55,6 +56,69 @@ The startup line says what was chosen, including when the arena cannot be shared
 ```
 
 `/metrics` has a `split_serve` block: requests, hand-overs, fallbacks, bytes moved and the time spent saving and restoring.
+
+## AMD prefill and Intel decode
+
+This experimental Linux path uses a Radeon 780M for long prompts and an Arc A770 for generation and short follow-ups.
+Each engine runs the same Qwen4-35B-A3B UD-IQ4_XS model with local DFlash2. Both devices can be card 0 because
+HIP and Level Zero number their devices separately. The two standalone draft workers are optional experiments.
+
+Build both engines from the same checkout. These commands use ROCm at `/opt/rocm`, Ninja and Intel oneAPI.
+
+```bash
+cmake -S engine -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_GEOMETRY=q4_lite -DCMAKE_HIP_ARCHITECTURES=gfx1103 \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  "-DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm --rocm-device-lib-path=/opt/rocm/amdgcn/bitcode"
+cmake --build build-hip --target strata
+source /opt/intel/oneapi/setvars.sh
+cmake -S engine/sycl -B build-sycl -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_SYCL_NO_ONEMKL=ON -DSTRATA_SYCL_PARITY=OFF -DSTRATA_Q4S=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON
+cmake --build build-sycl --target strata
+```
+
+Start with two working single-card GGUF run configs named `hip.json` and `sycl.json`. Use the same native trunk,
+experts, tokenizer, DFlash2 pack and draft vocabulary files. Use text only, one slot, eager loading, INT8 KV without
+rotation, 65536 context and block-input taps. Turn off MTP, vision, layer splitting and external drafting.
+Keep the device-specific runtime library paths and driver settings in each config. For the 780M use
+`STRATA_EXPERIMENTAL_GFX1103=1` in the HIP environment.
+
+From the checkout root, combine them with Python. The reserve values below are specific to this pair of cards.
+
+```python
+import json
+from pathlib import Path
+
+hip = json.loads(Path("hip.json").read_text())
+sycl = json.loads(Path("sycl.json").read_text())
+for cfg, backend, chunk, reserve in [(hip, "hip", "auto", "6144"), (sycl, "sycl", "128", "1024")]:
+    cfg.pop("parallel", None)
+    cfg.update(backend=backend, exe=str(Path(f"build-{backend}/strata").resolve()), drafting="dflash2")
+    cfg["dflash2"].update(family="qwen4", tap="block-input")
+    cfg["user_args"] = ["--spec", "8", "--draft-conf", "0.35", "--ple-io", "direct", "--mmap-experts",
+                        "--kv", "int8", "--max-context", "65536", "--prefill", chunk, "--vram-reserve-mib", reserve]
+hip.setdefault("env", {}).update(STRATA_EXPERIMENTAL_GFX1103="1", GPU_PINNED_MIN_XFER_SIZE="1000000")
+sycl.setdefault("env", {}).update(STRATA_DRAFT_WORKER_ADAPT="1", ONEAPI_DEVICE_SELECTOR="level_zero:gpu")
+sycl["pd_prefill"] = hip
+sycl["split_serve"] = {"prefill_gpu": 0, "decode_gpu": 0, "min_prompt_tokens": 2048, "shared_arena": False}
+Path("pd.json").write_text(json.dumps(sycl, indent=2) + "\n")
+```
+
+With the Terminal Python environment active, run
+
+```bash
+cd terminal
+python -c 'from serve.server import main; raise SystemExit(main())' \
+  --engine strata --config ../pd.json --host 127.0.0.1 --port 8080 --offline --strict-model
+```
+
+The server creates a private directory in `/dev/shm` for both processes. The HIP engine saves the session and up to
+2046 quantized DFlash2 rows. The SYCL engine checks the session, prompt and draft files before installing the rows.
+The server removes both files after the transfer. Check `split_serve.handed_over` and `split_serve.fallbacks` in
+`/metrics` after a long prompt. A refused handover makes the SYCL engine read the full prompt.
 
 ## When it helps
 
@@ -155,7 +219,7 @@ The session file is bound to everything that changes what its bytes mean. Both e
 they would not if `prefill_args`/`decode_args` changed them:
 
 - the model files (sampled by size and first and last MiB) and the engine version;
-- the backend (CUDA or HIP): **no cross-backend restore**;
+- the backend for ordinary session files. The private HIP to SYCL transfer above uses its own shared format identifier;
 - `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, `STRATA_KV_ROT`, the resolved rope settings, a loaded control vector;
 - the arithmetic switches that change the computed state (the engine lists them in the file's fingerprint).
 
@@ -176,9 +240,8 @@ That is the point of the two roles: the prefill engine can spend its VRAM on pro
 
 ## NVIDIA with AMD, and other PCs
 
-This version runs on any two cards of one make that each hold the model (the engine drives one make of card, and a session file is
-bound to its backend). It was tested on NVIDIA only. What the cases beyond it need, from reading the code and from #4000, none of it
-built or measured here:
+The original same-backend path was tested on NVIDIA. The following notes from #4000 cover other combinations beyond
+that path and the HIP to SYCL pair described above.
 
 **NVIDIA with AMD on one PC** (the setup in #4000):
 

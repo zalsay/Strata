@@ -9770,8 +9770,15 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     front hands a long prompt from the first to the second."""
     from serve import split as sp
     sp.check_cfg(cfg, spec)
-    arena, arena_note = sp.arena_path(cfg, spec)
-    work = sp.session_dir(spec)
+    if "pd_prefill" in cfg:
+        if sys.platform != "linux" or spec.get("dir") or spec["shared_arena"] is not False or lazy:
+            raise ValueError('HIP to SYCL needs Linux, eager loading, "shared_arena": false and the default directory')
+        sp.check_cfg(cfg["pd_prefill"], spec)
+        work = tempfile.mkdtemp(dir="/dev/shm", prefix="strata-pd-")
+        arena, arena_note = None, "HIP prefill, SYCL decode"
+    else:
+        arena, arena_note = sp.arena_path(cfg, spec)
+        work = sp.session_dir(spec)
     print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
           f"{spec['decode_gpu']} (prompts with {spec['min_prompt_tokens']}+ new tokens are handed over); {arena_note}",
           flush=True)
@@ -9779,13 +9786,22 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     try:
         for role in ("prefill", "decode"):
             rc = sp.role_cfg(cfg, spec, role)
+            role_exe = exe
+            if "pd_prefill" in cfg:
+                if role == "prefill":
+                    role_exe = rc["exe"]
+                    if engine_component.is_reference(role_exe):
+                        role_exe = _component_exe(role_exe, rc)
+                    else:
+                        role_exe = os.path.abspath(os.path.join(rc.get("cwd") or ".", role_exe))
+                rc.setdefault("env", {})["STRATA_PD_DIR"] = work
             if arena:
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+            engines[role] = StrataEngine(role_exe, engine_args(rc, role_exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, role_exe, effort_end),
+                                         retry_vram_args=nodraft_retry_args(rc, role_exe, effort_end), inkling=inkling_kind.is_inkling(rc))
     except BaseException:
         for e in engines.values():
             try:

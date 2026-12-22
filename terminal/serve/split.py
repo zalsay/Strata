@@ -9,7 +9,7 @@ Opt-in, in the run config (nothing changes without it):
 
     "split_serve": {"prefill_gpu": 0, "decode_gpu": 1}
 
-    prefill_gpu / decode_gpu   the card of each engine, numbered as nvidia-smi numbers them (required, different)
+    prefill_gpu / decode_gpu   the card of each engine, numbered within its backend (required, different cards)
     min_prompt_tokens          hand a request over only when the decode engine would read at least this many new tokens
                                itself (default 2048); a shorter tail is read by the decode engine in place
     dir                        where the session files go (default /dev/shm when it has room, else the temp folder)
@@ -18,8 +18,9 @@ Opt-in, in the run config (nothing changes without it):
     prefill_args / decode_args extra engine arguments for one role (a bigger expert cache for the decode engine, say)
 
 What must match between the two engines is what the session file checks (docs/SPLIT_SERVE.md): the model files, the engine
-version, the backend, --kv, --max-context, --kv-resident, --mtp-window, the rope settings and the arithmetic switches.  They
-start from one config, so they do.  Every failure on the way (a prefill engine that died, a refused file) is not an error
+version, the backend, --kv, --max-context, --kv-resident, --mtp-window, the rope settings and the arithmetic switches.
+The Linux HIP to SYCL path uses a separate pd_prefill config and a private DFlash2 handover format.
+Every failure on the way (a prefill engine that died, a refused file) is not an error
 for the client: the decode engine reads the prompt itself, as it would without the option.
 
 Honest limit of this first version: one request at a time (the Service's FIFO), one conversation resident on the decode
@@ -69,7 +70,13 @@ def split_spec(cfg: dict) -> dict | None:
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise SplitConfigError(f'"split_serve" needs "{k}": the number of a card (0, 1, ...), not {v!r}')
         cards.append(v)
-    if cards[0] == cards[1]:
+    if "pd_prefill" in cfg:
+        prefill = cfg["pd_prefill"]
+        if not isinstance(prefill, dict) or prefill.get("backend") != "hip" or cfg.get("backend") != "sycl":
+            raise SplitConfigError('"pd_prefill" needs a HIP prefill config and a SYCL decode config')
+        if not prefill.get("exe") or not isinstance(prefill.get("args"), list):
+            raise SplitConfigError('"pd_prefill" needs the HIP engine "exe" and "args"')
+    elif cards[0] == cards[1]:
         raise SplitConfigError(f'"split_serve": prefill_gpu and decode_gpu are both card {cards[0]}; each engine needs a '
                                "card of its own")
     out = {"prefill_gpu": cards[0], "decode_gpu": cards[1]}
@@ -119,14 +126,16 @@ def _suffixed(path, tag: str):
 def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     """The config of one engine of the split: its own card, log and learned-profile file; its role's extra arguments."""
     import copy
-    c = copy.deepcopy(cfg)
+    base = cfg["pd_prefill"] if role == "prefill" and "pd_prefill" in cfg else cfg
+    c = copy.deepcopy(base)
+    c.pop("pd_prefill", None)
     c.pop("split_serve", None)
     c["gpu"] = spec[f"{role}_gpu"]
     c.pop("hip_ordinal", None)
     c.pop("gpu_roles", None)                      # the roles were for a layer split over several cards
-    c["log"] = _suffixed(cfg.get("log"), role)
-    if cfg.get("expert_profile_save"):
-        c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
+    c["log"] = _suffixed(base.get("log"), role)
+    if base.get("expert_profile_save"):
+        c["expert_profile_save"] = _suffixed(base["expert_profile_save"], role)
     extra = spec[f"{role}_args"]
     if extra:
         c["args"] = list(c["args"]) + extra
@@ -407,6 +416,8 @@ class SplitEngine:
             rec["p_last"] = p_last
             try:
                 saved = yield from self._wait(lambda: P.session_file("save", path))
+                if cancel.is_set():
+                    return
                 self.__dict__["cur"] = D
                 restored = yield from self._wait(lambda: D.session_file("restore", path))
             except SessionRefused as e:
@@ -419,7 +430,9 @@ class SplitEngine:
                          "itself")
                 self.heal()
                 return
-            rec.update(save_ms=float(saved["ms"]), restore_ms=float(restored["ms"]), bytes=int(saved["bytes"]),
+            ring_bytes = os.path.getsize(path + ".df2") if os.path.isfile(path + ".df2") else 0
+            rec.update(save_ms=float(saved["ms"]), restore_ms=float(restored["ms"]),
+                       bytes=int(saved["bytes"]) + ring_bytes, ring_bytes=ring_bytes,
                        tokens=int(restored["tokens"]), ok=restored["tokens"] == n - 1)
             if not rec["ok"]:
                 self.say(f"[strata] split: the decode engine restored {restored['tokens']} tokens, not the {n - 1} the "
@@ -427,10 +440,11 @@ class SplitEngine:
                 rec["ok"] = restored["tokens"] > 0
         finally:
             self.__dict__["cur"] = D
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            for file in (path, path + ".df2"):
+                try:
+                    os.unlink(file)
+                except OSError:
+                    pass
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         D = self.decode
@@ -459,7 +473,8 @@ class SplitEngine:
                 st["fallbacks"] += 1
         self.__dict__["cur"] = D
         produced: list[int] = []
-        ok = False
+        previous = D.last
+        gen = None
         try:
             gen = D.generate(ids, max_new, sampling, cancel, embeddings=embeddings) if embeddings is not None \
                 else D.generate(ids, max_new, sampling, cancel)
@@ -467,11 +482,17 @@ class SplitEngine:
                 if t is not None:
                     produced.append(t)
                 yield t
-            ok = True
         finally:
-            self.__dict__["held"] = (ids + produced) if ok else []
-            if rec.get("ok") and ok:
-                self._account(ids, rec)
+            # The HTTP layer closes the iterator immediately on EOS. Drain the
+            # inner engine's DONE before accounting, including that early exit.
+            self.__dict__["held"] = []
+            if gen is not None:
+                gen.close()
+            if D.last is not previous and D.last:
+                if not cancel.is_set() and D.last.get("finish") != "nonfinite":
+                    self.__dict__["held"] = ids + produced
+                if rec.get("ok"):
+                    self._account(ids, rec)
 
     def _account(self, ids, rec: dict) -> None:
         """The figures of the engine's last DONE, as the whole request: the prefill engine's read, the file steps and the
@@ -479,6 +500,9 @@ class SplitEngine:
         D = self.decode
         last = dict(D.last or {})
         p = rec.get("p_last") or {}
+        if rec.get("ring_bytes"):
+            self.say(f"[PD] prefill {p.get('reused')} reused, {p.get('prompt_read')} read, {p.get('prompt_ms')} ms; "
+                     f"decode {last.get('reused')} reused, {last.get('prompt_read')} read, {last.get('prompt_ms')} ms")
         total_prompt_ms = rec["prefill_ms"] + rec["save_ms"] + rec["restore_ms"] + float(last.get("prompt_ms") or 0.0)
         p_read = p.get("prompt_read")
         if p_read is None:

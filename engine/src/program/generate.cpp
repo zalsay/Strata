@@ -131,6 +131,7 @@
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #define STRATA_DRAFT_WORKER 1
 #include "strata/core/draft_worker.hpp"
+#include "strata/core/pd_ring.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #endif
 #include "strata/core/r9700_q4_draft.hpp"
@@ -17012,9 +17013,9 @@ int main(int argc, char** argv) {
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
-        std::optional<uint64_t> model_fp, config_fp;
+        std::optional<uint64_t> model_fp, config_fp, pd_config_fp;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
-                                    const std::function<void()>& next_file) -> bool {
+                                    const std::function<void()>& next_file, bool pd = false) -> bool {
             if (!model_fp) {
                 // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
                 // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
@@ -17047,7 +17048,8 @@ int main(int argc, char** argv) {
                     return false;
                 model_fp = fp;
             }
-            if (!config_fp) {
+            auto& selected_fp = pd ? pd_config_fp : config_fp;
+            if (!selected_fp) {
                 strata::core::SessionConfig c;
                 c.engine_version = STRATA_VERSION;
 #if defined(STRATA_USE_HIP)
@@ -17085,10 +17087,17 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_core_end", lad.core_end});
                 }
 #endif
-                config_fp = strata::core::session_config_fingerprint(c);
+                if (pd) {
+                    if (std::string(strata::core::kGeometryName) != "q4_lite" || c.kv != "int8" ||
+                        c.kv_rot || c.max_context != 65536 || !use_df2 || use_mtp || !o.draft_tap_block ||
+                        o.vision || !o.mtp.empty() || o.native_preset.empty())
+                        throw std::runtime_error("unsupported PD model, KV or draft settings");
+                    c.backend = "pd-hip-sycl-q4lite-int8-v1";
+                }
+                selected_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
-            id.config = *config_fp;
+            id.config = *selected_fp;
             return true;
         };
         // The conversation cache's SSD tier (P2 of the cache admission design; conversation_spill.hpp).  A parked conversation the
@@ -23919,11 +23928,29 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 strata::core::SessionFileIdentity id;
+#if defined(STRATA_DRAFT_WORKER)
+                strata::core::PdRing ring;
+                const bool pd = strata::core::PdRing::enabled(path);
+#else
+                constexpr bool pd = false;
+#endif
                 try {
-                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
+                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); }, pd)) {
                         refuse(err, strata::core::SessionError::io);
                         continue;
                     }
+#if defined(STRATA_DRAFT_WORKER)
+                    if (pd) {
+                        if (!save) throw std::runtime_error("PD direction mismatch");
+                        ring.check(df2);
+                        if (!live_ok || !live_imgs.empty()) throw std::runtime_error("PD needs a complete text session");
+                        ring.capture(df2, live);
+                        ring.write(path);
+                        std::fprintf(stderr, "PD model %llx config %llx, DFlash2 %zu rows, %zu bytes in %.2f ms\n",
+                                     (unsigned long long) id.model, (unsigned long long) id.config, ring.rows.size(), ring.bytes(), ms());
+                        id.config = ring.fingerprint(id.config, o.draft_model, df2_vocab_path());
+                    }
+#endif
                 } catch (const std::bad_alloc&) {
                     refuse("session identity: out of memory", strata::core::SessionError::memory);
                     continue;

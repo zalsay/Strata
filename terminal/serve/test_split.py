@@ -23,6 +23,20 @@ class Config(unittest.TestCase):
         self.assertIs(s["shared_arena"], True)
         self.assertEqual((s["prefill_args"], s["decode_args"]), ([], []))
 
+    def test_hip_and_sycl_have_separate_device_numbers(self):
+        cfg = {"backend": "sycl", "exe": "decode", "args": ["--prefill", "128"],
+               "pd_prefill": {"backend": "hip", "exe": "prefill", "args": ["--prefill", "auto"]},
+               "split_serve": {"prefill_gpu": 0, "decode_gpu": 0, "shared_arena": False}}
+        spec = split_spec(cfg)
+        p, d = role_cfg(cfg, spec, "prefill"), role_cfg(cfg, spec, "decode")
+        self.assertEqual((p["gpu"], d["gpu"]), (0, 0))
+        self.assertEqual((p["exe"], d["exe"]), ("prefill", "decode"))
+        self.assertEqual((p["args"][-1], d["args"][-1]), ("auto", "128"))
+        self.assertNotIn("pd_prefill", d)
+        cfg["pd_prefill"]["backend"] = "sycl"
+        with self.assertRaises(SplitConfigError):
+            split_spec(cfg)
+
     def test_mistakes_are_said(self):
         bad = [{"split_serve": 1}, {"split_serve": {"prefill_gpu": 0}}, {"split_serve": {"prefill_gpu": 1, "decode_gpu": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": -1}}, {"split_serve": {"prefill_gpu": True, "decode_gpu": 1}},
@@ -172,6 +186,38 @@ class Handover(unittest.TestCase):
         self.assertGreaterEqual(last["prompt_ms"], 12.0 + 7.0 + 50.0)                  # the file steps and the decode engine's start
         self.assertLess(last["prompt_ms"], 12.0 + 7.0 + 50.0 + 1000.0)
         self.assertEqual(last["split_bytes"], 1000)
+
+    def test_closing_on_eos_preserves_the_prefix_and_handover_stats(self):
+        ids = list(range(500))
+
+        def decode(*args):
+            try:
+                yield 100
+            finally:
+                self.d.last = {"finish": "stop", "generated": 1, "prompt_read": 1}
+
+        self.d.generate = decode
+        stream = self.e.generate(ids, 5, {}, self.cancel)
+        self.assertEqual(next(t for t in stream if t is not None), 100)
+        stream.close()
+        self.assertEqual(self.e.held, ids + [100])
+        self.assertFalse(self.e.wants_handover(ids + [100, 101, 102])[0])
+        self.assertEqual(self.d.last["split_bytes"], 1000)
+
+    def test_cancel_after_save_cleans_up_the_dflash2_file(self):
+        save = self.p.session_file
+
+        def cancel_after_save(action, path):
+            result = save(action, path)
+            with open(path + ".df2", "wb") as f:
+                f.write(b"ring")
+            self.cancel.set()
+            return result
+
+        self.p.session_file = cancel_after_save
+        self.assertEqual(self.run_one(list(range(500))), [])
+        self.assertEqual(self.d.session, [])
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_a_short_prompt_stays_on_the_decode_engine(self):
         self.run_one(list(range(50)))

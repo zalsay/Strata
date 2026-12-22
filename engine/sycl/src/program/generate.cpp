@@ -90,7 +90,9 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/dflash2.hpp"
 #if defined(__linux__)
 #include "strata/core/draft_worker.hpp"
+#include "strata/core/pd_ring.hpp"
 #endif
+#include "strata/core/serve_stop_bound.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
 namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
@@ -8876,9 +8878,9 @@ int main(int argc, char **argv) try {
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
-        std::optional<uint64_t> model_fp, config_fp;
+        std::optional<uint64_t> model_fp, config_fp, pd_config_fp;
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
-                                    const std::function<void()>& next_file) -> bool {
+                                    const std::function<void()>& next_file, bool pd = false) -> bool {
             if (!model_fp) {
                 // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
                 // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
@@ -8911,7 +8913,8 @@ int main(int argc, char **argv) try {
                     return false;
                 model_fp = fp;
             }
-            if (!config_fp) {
+            auto& selected_fp = pd ? pd_config_fp : config_fp;
+            if (!selected_fp) {
                 strata::core::SessionConfig c;
                 c.engine_version = STRATA_VERSION;
 #if defined(STRATA_USE_HIP)
@@ -8941,10 +8944,17 @@ int main(int argc, char **argv) try {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
-                config_fp = strata::core::session_config_fingerprint(c);
+                if (pd) {
+                    if (std::string(strata::core::kGeometryName) != "q4_lite" || c.kv != "int8" ||
+                        c.kv_rot || c.max_context != 65536 || !use_df2 || use_mtp || !o.draft_tap_block ||
+                        o.vision || !o.mtp.empty() || o.native_preset.empty())
+                        throw std::runtime_error("unsupported PD model, KV or draft settings");
+                    c.backend = "pd-hip-sycl-q4lite-int8-v1";
+                }
+                selected_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
-            id.config = *config_fp;
+            id.config = *selected_fp;
             return true;
         };
         // The conversation cache's SSD tier (conversation_spill.hpp; 0.2.17's P2 of the cache admission design), in this
@@ -11509,11 +11519,27 @@ int main(int argc, char **argv) try {
                     return 1;
                 }
                 strata::core::SessionFileIdentity id;
+#if defined(__linux__)
+                strata::core::PdRing ring;
+                const bool pd = strata::core::PdRing::enabled(path);
+#else
+                constexpr bool pd = false;
+#endif
                 try {
-                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
+                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); }, pd)) {
                         refuse(err, strata::core::SessionError::io);
                         continue;
                     }
+#if defined(__linux__)
+                    if (pd) {
+                        if (save) throw std::runtime_error("PD direction mismatch");
+                        ring.check(df2);
+                        ring.read(path, o.max_context);
+                        std::fprintf(stderr, "PD model %llx config %llx, DFlash2 %zu rows, %zu bytes in %.2f ms\n",
+                                     (unsigned long long) id.model, (unsigned long long) id.config, ring.rows.size(), ring.bytes(), ms());
+                        id.config = ring.fingerprint(id.config, o.draft_model, df2_vocab_file);
+                    }
+#endif
                 } catch (const std::bad_alloc&) {
                     refuse("session identity: out of memory", strata::core::SessionError::memory);
                     continue;
@@ -11641,6 +11667,16 @@ int main(int argc, char **argv) try {
                         refuse(err);
                         continue;
                     }
+#if defined(__linux__)
+                    if (pd) {
+                        try {
+                            ring.prepare(image.live.ids);
+                        } catch (const std::exception& e) {
+                            refuse(e.what());
+                            continue;
+                        }
+                    }
+#endif
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, [&] {
                                                                                  dpct::get_current_device()
@@ -11665,6 +11701,9 @@ int main(int argc, char **argv) try {
                         std::fflush(stdout);
                         return 1;
                     }
+#if defined(__linux__)
+                    if (pd) ring.install(df2);
+#endif
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
@@ -14007,6 +14046,13 @@ int main(int argc, char **argv) try {
                 if (!fol.empty() && fol_lp != nullptr && !ver.window_logprobs(fol_tgt, a + 1, produced_n, -1, fol_lp, err)) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
+                }
+                // Keep the live session and draft ring at the last token actually emitted.
+                static const bool stop_bound = strata::core::serve_stop_bound_on(std::getenv("STRATA_SERVE_STOP_BOUND"));
+                if (stop_bound) {
+                    a = strata::core::serve_stop_bound(a + 1, max_new - produced_n, outv.data(), [&](int32_t y) {
+                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    }) - 1;
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }

@@ -24,6 +24,7 @@ namespace strata::core {
 class NativeHead;
 
 class Dflash2Drafter {
+    friend struct PdRing;
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
