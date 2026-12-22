@@ -163,6 +163,28 @@ prefill capacity. Check both engine logs for `PD pipeline` timings and the serve
 tokens reused at decode. The reported prompt time includes the final state transfer. Remove `pipeline`
 to return to the sequential handover.
 
+### Reuse the Arc prompt workspace for decode experts
+
+For Q4 Lite with native GGUF weights, enable this in the SYCL configuration before writing the file.
+It works with the HIP pipeline above or a single SYCL engine. Use one request slot, `--mmap-experts`,
+an expert profile, fixed KV capacity and a numeric `--prefill` chunk. Leave `--no-prefill-borrow` off
+the SYCL argument list.
+
+```python
+sycl["env"]["STRATA_SYCL_PREFILL_RECLAIM"] = "1"
+```
+
+The prompt workspace temporarily occupies whole expert slots below the first 4 GiB boundary in the
+cache allocation. This keeps oneMKL operands within the address range used on the A770. The engine
+waits for prompt work to finish and refills those slots before decode. It favors experts routed by
+the last 128 tokens of the final chunk on each SYCL layer. Layers read by HIP keep their previous
+experts. Short follow-ups read through decode windows skip the transfer.
+
+With `--expert-cache auto`, the larger cache can raise peak VRAM use. Set `--vram-reserve-mib` on
+the SYCL engine to adjust the margin. Compare prompt time including the refill, time to first text,
+decode speed and local memory residency. The engine logs the slot range, promotions and refill time.
+Remove `STRATA_SYCL_PREFILL_RECLAIM` to restore the normal borrowing policy.
+
 ## When it helps
 
 Prefill needs matrix units and compute. Decode is limited by memory bandwidth and by how much of the model sits in VRAM. If one

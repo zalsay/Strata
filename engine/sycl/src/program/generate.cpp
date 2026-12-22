@@ -100,6 +100,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/reclaim.hpp"
 #include "strata/prefill/fit_out_rule.hpp"
 namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
 #include "strata/platform/aux_cpus.hpp"
@@ -2588,6 +2589,22 @@ int main(int argc, char **argv) try {
     // allocation, reserved exactly by owned_prefill_mib) and keep an automatic chunk under 4 GiB, until the SYCL BLAS
     // stages operands as the CUDA/HIP shims do. Battlemage keeps the old default (its long prompts were measured
     // correct with borrowing). --prefill-borrow overrides, for testing the staging fix. A layer split keeps its rule.
+    // Opt in to a bounded SYCL loan. Each side of the HIP/SYCL pipeline is
+    // a separate process, so only the SYCL process needs this setting.
+    const char* reclaim_env = std::getenv("STRATA_SYCL_PREFILL_RECLAIM");
+    const bool reclaim = reclaim_env && std::strcmp(reclaim_env, "1") == 0;
+    if (reclaim) {
+        if (!o.serve || o.batch || !o.layer_split.empty() || o.ep_device >= 0 || o.peer_device >= 0 ||
+            remote_caches || o.vram_elastic || o.resident_cpu_experts || !o.mmap_experts ||
+            o.expert_profile.empty() || o.no_prefill_borrow || o.prefill_auto || o.prefill_chunk <= 0 ||
+            std::strcmp(strata::core::kGeometryName, "q4_lite") != 0) {
+            std::fprintf(stderr, "strata: STRATA_SYCL_PREFILL_RECLAIM needs single-slot Q4 Lite --serve, "
+                                 "--mmap-experts, --expert-profile and a fixed --prefill chunk, without "
+                                 "--no-prefill-borrow, resident CPU experts, elastic VRAM or other SYCL devices\n");
+            return 2;
+        }
+        borrow_explicit = true;
+    }
     if (!borrow_explicit) {
         static const bool alchemist = [] {
             try {
@@ -4082,6 +4099,10 @@ int main(int argc, char **argv) try {
     // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
     // exact `Prefill::bytes_needed` as soon as it can.
     const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    if (reclaim && !qwen4_gguf_experts()) {
+        std::fprintf(stderr, "strata: SYCL prefill reclaim requires native GGUF experts\n");
+        return 2;
+    }
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -8140,9 +8161,20 @@ int main(int argc, char **argv) try {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
         };
+        // Keep every oneMKL operand below the Alchemist 4 GiB offset boundary.
+        // Use the last complete slots there, keeping the top of the profile hot.
+        const int64_t reclaim_end = reclaim ? xcache.slots_within(4LL << 30) : 0;
+        auto loan_end = [&](const PfPart& p) -> int64_t {
+            return reclaim ? reclaim_end : p.cache->slots();
+        };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
         auto cache_slots_for = [&](const strata::core::ExpertCache& xc, uint64_t need) -> int64_t {
+            if (reclaim) {
+                const uint64_t limit = xc.slot_offset(reclaim_end);
+                if (need > limit) return xc.slots() + 1;   // decline this chunk in fits_one
+                return reclaim_end - xc.slots_within(int64_t(limit - need));
+            }
             if (xc.slot_offsets() != nullptr) {   // sized slots: from the end until they hold `need`
                 int64_t k = 0;
                 while (k < xc.slots() &&
@@ -8156,10 +8188,7 @@ int main(int argc, char **argv) try {
             return cache_slots_for(*p.cache, strata::prefill::Prefill::bytes_needed(g, *p.ses, c));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
-            strata::core::ExpertCache& xc = *p.cache;
-            return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
-                                     : (uint64_t) (xc.slots() - first) *
-                                           (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
+            return p.cache->slot_offset(loan_end(p)) - p.cache->slot_offset(first);
         };
         // #340: a layer split whose caches already hold most experts streams few of them through the prompt path, so
         // the 384-slot ring (sized for a card that streams nearly every expert of a chunk) only makes every stage's
@@ -8332,7 +8361,7 @@ int main(int argc, char **argv) try {
                                          "every expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
                 o.prefill_chunk = chunk;
                 for (PfPart& p : pf_parts) {
-                    p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
+                    p.first = (int32_t) (loan_end(p) - part_slots(p, chunk));
                     p.first_now = p.first;
                 }
                 // #340: a split stage whose card still has room for the chunk's buffers (its cache already holds
@@ -8397,12 +8426,29 @@ int main(int argc, char **argv) try {
         } else if (o.prefill_auto && d_res == nullptr) {
             o.prefill_chunk = 1024;       // #85: no expert cache at all (a full 8 GB card): small buffers of its own
         }
+        std::vector<int32_t> prompt_hits;
+        if (reclaim) {
+            if (!borrow || strata::core::qsa_kv_elastic()) {
+                std::fprintf(stderr, "strata: SYCL prefill reclaim needs a loan below 4 GiB and fixed KV capacity\n");
+                return 2;
+            }
+            prompt_hits.resize(host_res.size());
+            sp.on_routes = [&](int64_t layer, const int32_t* ids, int64_t count) {
+                // Prefer the final instruction over repeated long-context filler.
+                // The host grouping path has already validated these IDs.
+                auto* hits = prompt_hits.data() + layer * g.n_expert;
+                std::fill_n(hits, g.n_expert, 0);
+                for (int64_t i = std::max<int64_t>(0, count - 128 * K); i < count; ++i) ++hits[ids[i]];
+            };
+            std::fprintf(stderr, "strata serve: SYCL prefill reclaim slots [%d, %lld), %lld experts for decode\n",
+                         lend_first, (long long) reclaim_end, (long long) xcache.slots());
+        }
         bool any_loan = borrow != nullptr;
         for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
         if (any_loan) {
             if (borrow != nullptr)
                 std::fprintf(stderr, "strata serve: the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)\n",
-                             (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
+                             (long long) (loan_end(pf_parts[0]) - lend_first), (double) borrow_bytes / 1073741824.0);
             for (size_t i = 1; i < pf_parts.size(); ++i)   // one loan per stage, from that stage's own cache
                 if (pf_parts[i].first >= 0) std::fprintf(stderr, "strata serve:   CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)\n",
                              pf_parts[i].dev, (long long) (pf_parts[i].cache->slots() - pf_parts[i].first),
@@ -8533,7 +8579,11 @@ int main(int argc, char **argv) try {
                 if (any_loan) {                  // smaller loans for the smaller chunk
                     for (PfPart& p : pf_parts)
                         if (p.first >= 0) {
-                            p.first = (int32_t) (p.cache->slots() - part_slots(p, next));
+                            p.first = (int32_t) (loan_end(p) - part_slots(p, next));
+                            if (p.first < 0) {
+                                std::fprintf(stderr, "strata serve: smaller prompt workspace exceeds the loan region\n");
+                                return 1;
+                            }
                             p.first_now = p.first;
                         }
                     lend_first = pf_parts[0].first;
@@ -12980,11 +13030,19 @@ int main(int argc, char **argv) try {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.sp != nullptr && !p.sp->idle(e)) return false;
+                // A promoted expert needs a copy even if its slot's original
+                // contents survived. Refill all slots on this opt-in path.
+                if (reclaim && !stop_req.load()) {
+                    const int promoted = strata::prefill::promote_prompt_experts(
+                        p.lent, host_res, prompt_hits, (int32_t) g.n_expert);
+                    std::fprintf(stderr, "strata serve: SYCL prefill reclaim promoted %d of %zu slots\n",
+                                 promoted, p.lent.size());
+                }
                 const uint8_t* const base_ptr = (p.cache != nullptr && p.first_now >= 0) ? p.cache->device_slot(p.first_now) : nullptr;
                 size_t queued = 0;
                 int64_t n_skipped = 0;
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
+                    if (!reclaim && p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
@@ -13060,7 +13118,7 @@ int main(int argc, char **argv) try {
                         if (!p.lent.empty() && !refill_one(p, e)) return false;
                 }
                 if (n_parts > 0) res_upload();
-                if (trace && n_parts > 0) {
+                if ((trace || reclaim) && n_parts > 0) {
                     std::fprintf(stderr, "strata trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
                                  (long long) n_lent, (long long) n_parts,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count());
@@ -13107,16 +13165,18 @@ int main(int argc, char **argv) try {
                         if (!refill_one(p, e)) return false;
                     }
                     const strata::core::OnDevice on(p.dev);
-                    const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - part_slots(p, want)));
+                    const int64_t end = loan_end(p);
+                    const int32_t first = std::max<int32_t>(p.first, (int32_t) (end - part_slots(p, want)));
                     if (want != p.sp->chunk() || first != p.first_now) {
                         if (!p.sp->relayout(want, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
                     }
                     if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+                    if (reclaim) std::fill(prompt_hits.begin(), prompt_hits.end(), 0);
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
-                            if (host_res[i] >= first) {
+                            if (host_res[i] >= first && (!reclaim || host_res[i] < end)) {
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;
@@ -13169,6 +13229,7 @@ int main(int argc, char **argv) try {
                     err = ex.what();
                 }
                 b60_layouts.packed(true);
+                if (reclaim && !ok) std::fill(prompt_hits.begin(), prompt_hits.end(), 0);
                 std::string refill_err;
                 if (!refill(refill_err)) {
                     std::printf("ERR pipeline refill failed: %s\n", refill_err.c_str());
