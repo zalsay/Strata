@@ -3,6 +3,7 @@
 
 #include "ling32_kernels.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -356,6 +357,34 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         if (v > 0 && v < target.cfg.V) draft_vocab_ = v;
     }
 
+    return init_storage(stream, err);
+}
+
+bool Q4Dflash2::init_standalone(Standalone weights, cudaStream_t stream, std::string& err) {
+    if (!blob_ || ready_ || !weights.embed || !weights.project || !weights.token_ids ||
+        !weights.scratch_bytes || weights.rows < K::kDf2TopK || weights.rows > vocab_ ||
+        vocab_ != 248320 || mask_token_ != 248077 || L_ != 5 || I_ != 6144 || group_ != 16 ||
+        rank_ != 256 || window_ != 2048 || !q4_ || !cb_q4_ || !tap_block_input_ ||
+        taps_ != std::vector<int>({19, 23, 27, 31, 35})) {
+        err = "incompatible Qwen4 DFlash2 weights or tap layout";
+        return false;
+    }
+    const auto& fc = find("fc.weight");
+    const auto& pred = find("candidate_selector.predecessor_codebook");
+    const auto& succ = find("candidate_selector.successor_codebook");
+    if (fc.cols != int64_t(taps_.size()) * N_ || fc.rows != N_ ||
+        pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_ ||
+        pred.dtype != "q4_0" || succ.dtype != "q4_0") {
+        err = "incompatible DFlash2 feature width or selector vocabulary";
+        return false;
+    }
+    causal_attn_ = strata::core::dflash2_causal_attention("", "q4_lite");
+    standalone_ = std::move(weights);
+    draft_vocab_ = standalone_.rows;
+    return init_storage(stream, err);
+}
+
+bool Q4Dflash2::init_storage(cudaStream_t stream, std::string& err) {
     // Allocate all scratch & KV rings in ONE contiguous device slab (minimizes Level Zero USM handle overhead on Arc i915)
     size_t slab_bytes = 0;
     uint8_t* base = nullptr;
@@ -369,7 +398,7 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
     const size_t tap_w = taps_.size() * static_cast<size_t>(N_);
     const size_t max_blk_w = static_cast<size_t>(std::max({N_, I_, NH_ * HD_}));
     const size_t ds = static_cast<size_t>(dyn_stride());
-    const size_t q8_head_bytes = static_cast<size_t>(kDrafts) * (N_ / 64) * sizeof(L::Q8Blk);
+    const size_t q8_head_bytes = standalone_.project ? standalone_.scratch_bytes : static_cast<size_t>(kDrafts) * (N_ / 64) * sizeof(L::Q8Blk);
 
     auto layout_all = [&]() {
         for (int l = 0; l < L_; ++l) {
@@ -455,6 +484,7 @@ void Q4Dflash2::destroy() {
     tensors_.clear();
     taps_.clear();
     target_ = nullptr;
+    standalone_ = {};
     vram_ = 0;
     pos_ = 0;
     ready_ = false;
@@ -499,8 +529,12 @@ bool Q4Dflash2::ingest_taps(const float* d_taps, int n, int pos0, cudaStream_t s
 }
 
 bool Q4Dflash2::draft_block(int anchor_tok, int pos_anchor, int max_k, float draft_conf,
-                            int* out_toks, int& out_k, cudaStream_t stream, std::string& err) {
+                            int* out_toks, int& out_k, cudaStream_t stream, std::string& err, float* out_probs) {
     out_k = 0;
+    if (!ready_ || anchor_tok < 0 || anchor_tok >= vocab_ || (standalone_.embed && pos_anchor != pos_)) {
+        err = "invalid draft anchor or stale ring";
+        return false;
+    }
     const int k_cap = std::max(0, std::min(max_k, kDrafts));
     if (k_cap <= 0) return true;
     try {
@@ -518,8 +552,12 @@ bool Q4Dflash2::draft_block(int anchor_tok, int pos_anchor, int max_k, float dra
 
         K::df2_rope_table_inv(d_blk_pos_, B, rope_inv_, rt_blk_, qs);
 
-        L::embed_s8k(target_->embed.p, N_, d_blk_toks_, B, h_rot_, stream);
-        L::fwht128(h_rot_, h_, B, N_, stream);
+        if (standalone_.embed) {
+            standalone_.embed(d_blk_toks_, h_, qs);
+        } else {
+            L::embed_s8k(target_->embed.p, N_, d_blk_toks_, B, h_rot_, stream);
+            L::fwht128(h_rot_, h_, B, N_, stream);
+        }
 
         K::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, qs);
         const int ds = dyn_stride();
@@ -563,12 +601,16 @@ bool Q4Dflash2::draft_block(int anchor_tok, int pos_anchor, int max_k, float dra
                                   f32(next_gamma), (l + 1 < L_) ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, qs);
         }
 
-        // Fused FWHT-128 + Q8_1 quantization on rows 1..kDrafts -> 7-token DP4A projection over target.head!
-        L::quant_q8(fn_ + N_, static_cast<L::Q8Blk*>(d_q8_head_), kDrafts, N_, true, stream);
-        DevMat head_sub = target_->head;
-        head_sub.rows = draft_vocab_;
-        gemv_dense(head_sub, d_q8_head_, true, kDrafts, logits_, draft_vocab_, stream);
-        K::df2_topk(logits_, draft_vocab_, nullptr, kDrafts, topscratch_, topval_, toptok_, qs);
+        const int projection_rows = standalone_.project ? k_cap : kDrafts;
+        if (standalone_.project) {
+            standalone_.project(fn_ + N_, d_q8_head_, logits_, projection_rows, qs);
+        } else {
+            L::quant_q8(fn_ + N_, static_cast<L::Q8Blk*>(d_q8_head_), kDrafts, N_, true, stream);
+            DevMat head_sub = target_->head;
+            head_sub.rows = draft_vocab_;
+            gemv_dense(head_sub, d_q8_head_, true, kDrafts, logits_, draft_vocab_, stream);
+        }
+        K::df2_topk(logits_, draft_vocab_, standalone_.token_ids, projection_rows, topscratch_, topval_, toptok_, qs);
 
         int32_t h_tok[kDrafts] = {};
         float h_prob[kDrafts] = {};
@@ -577,7 +619,7 @@ bool Q4Dflash2::draft_block(int anchor_tok, int pos_anchor, int max_k, float dra
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, qs, xqp_, xdp_);
             const uint16_t* pred_cb = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off);
             const uint16_t* succ_cb = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off);
-            K::df2_select(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, kDrafts,
+            K::df2_select(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, projection_rows,
                           d_anchor_tok_, d_out_tok_, d_out_prob_, qs, cb_q4_);
             cudaMemcpyAsync(h_tok, d_out_tok_, sizeof(h_tok), cudaMemcpyDeviceToHost, stream);
             cudaMemcpyAsync(h_prob, d_out_prob_, sizeof(h_prob), cudaMemcpyDeviceToHost, stream);
@@ -609,6 +651,7 @@ bool Q4Dflash2::draft_block(int anchor_tok, int pos_anchor, int max_k, float dra
             cum_prob *= h_prob[i];
             if (i > 0 && draft_conf > 0.0f && cum_prob < draft_conf) break;
             out_toks[i] = h_tok[i];
+            if (out_probs) out_probs[i] = h_prob[i];
             ++keep_k;
         }
         out_k = keep_k;
@@ -695,7 +738,7 @@ bool Q4Dflash2::generate_serve(Q4Engine& main_eng, int first_tok, int max_more_t
     hit_nonfinite = false;
     if (max_more_tokens <= 0) return true;
 
-    const int V = target_->cfg.V;
+    const int V = static_cast<int>(vocab_);
     const bool greedy_plain = sp.is_greedy_plain();
     cudaStream_t st = main_eng.stream();
 

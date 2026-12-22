@@ -145,7 +145,7 @@ void df2_rope_inv(float theta, double* inv, void* stream) {
         h_cyc[2 * i + 0] = t.hi[i];
         h_cyc[2 * i + 1] = t.lo[i];
     }
-    strata::q_of(stream)->memcpy(inv, h_cyc, sizeof(h_cyc));
+    strata::q_of(stream)->memcpy(inv, h_cyc, sizeof(h_cyc)).wait_and_throw();  // stack-backed source
 }
 
 void df2_rope_table(const int32_t* pos, int rows, float theta, float* table, void* stream) {

@@ -320,7 +320,11 @@ static void get_device_info(device_info &out, const sycl::device &dev) {
 #endif
   prop.set_host_unified_memory(dev.has(sycl::aspect::usm_host_allocations));
   // dpct leaves _integrated unset, so iGPUs report 0 and the expert cache is not sized from MemAvailable.
+#if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER < 20260100
+  prop.set_integrated(dev.get_info<sycl::info::device::host_unified_memory>());
+#else
   prop.set_integrated(dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu));
+#endif
 
   prop.set_max_clock_frequency(
       dev.get_info<sycl::info::device::max_clock_frequency>() * 1000);

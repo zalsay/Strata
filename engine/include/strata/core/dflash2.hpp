@@ -214,6 +214,7 @@ public:
     /// Opt-in G2 disjoint Green Context partition (#8962): bind drafter streams to decode_ctx.
     void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
+    const float* debug_logits_device() const { return logits_; }
     bool debug_rows(std::vector<float>& rows, std::string& err);
     /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);

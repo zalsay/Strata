@@ -43,6 +43,15 @@ public:
 
     bool load(const std::string& pack_path, int device, std::string& err, const std::string& tap_override = "");
     bool init(const GpuModel& target, cudaStream_t stream, std::string& err, int draft_vocab = 0);
+    // Worker-owned GGUF weights and device row-to-token map. All operations use this drafter's in-order queue.
+    struct Standalone {
+        std::function<void(const int32_t*, float*, void*)> embed;
+        std::function<void(const float*, void*, float*, int, void*)> project;
+        const int32_t* token_ids = nullptr;
+        int rows = 0;
+        size_t scratch_bytes = 0;
+    };
+    bool init_standalone(Standalone weights, cudaStream_t stream, std::string& err);
     void destroy();
 
     void reset(cudaStream_t stream = nullptr);
@@ -53,7 +62,8 @@ public:
 
     // Propose up to `max_k` (1..7) draft tokens starting from `anchor_tok` at `pos_anchor`.
     bool draft_block(int anchor_tok, int pos_anchor, int max_k, float draft_conf,
-                     int* out_toks, int& out_k, cudaStream_t stream, std::string& err);
+                     int* out_toks, int& out_k, cudaStream_t stream, std::string& err, float* out_probs = nullptr);
+    const float* logits_device() const { return logits_; }
 
     // Greedy speculative decode for --ids / --bench-ctx
     bool generate_greedy(Q4Engine& main_eng, int first_tok, int gen_tokens, int max_k, float draft_conf,
@@ -111,6 +121,8 @@ private:
     std::vector<int> taps_;
     std::vector<Tensor> tensors_;
 
+    bool init_storage(cudaStream_t stream, std::string& err);
+    Standalone standalone_;
     const GpuModel* target_ = nullptr;
     uint8_t* blob_ = nullptr;
     uint8_t* slab_ = nullptr;

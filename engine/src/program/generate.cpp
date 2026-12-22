@@ -128,6 +128,11 @@
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#define STRATA_DRAFT_WORKER 1
+#include "draft_worker.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
+#endif
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/core/draft_cap.hpp"
 #include "strata/kernels/r9700_suffix_sam.hpp"
@@ -1433,6 +1438,9 @@ struct Options {
     std::string mtp_draft_vocab;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
+#if defined(STRATA_DRAFT_WORKER)
+    std::string draft_worker;
+#endif
     std::string draft, draft_model;
     /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
     /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
@@ -1637,6 +1645,9 @@ void usage() {
                  "                       16..31 run --loop-passes times (default 2); no --batch, no conversation cache, prompts read in windows\n"
                  "  --loop-passes T      the core's passes with --loop-adapter (2..8)\n"
 #endif
+#if defined(STRATA_DRAFT_WORKER)
+                 "  --draft-worker SOCKET  opt in to a local SYCL Qwen4 DFlash2 worker (single-slot --serve, greedy or sampled text)\n"
+#endif
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-tap output|block-input  which tensor of each target layer PACK reads (default auto: block-input\n"
@@ -1692,7 +1703,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -4642,6 +4653,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
+#if defined(STRATA_DRAFT_WORKER)
+        else if (a == "--draft-worker") o.draft_worker = next("--draft-worker");
+#endif
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
@@ -5770,6 +5784,13 @@ int main(int argc, char** argv) {
         // the whole 8K prompt back into 4 chunks (measured: 2048 against 8192 costs ~26% of an 8K prompt on this box).
         o.prefill_chunk = o.prefill_own_keep_chunk ? o.prefill_chunk : 2048;
     }
+#if defined(STRATA_DRAFT_WORKER)
+    if (!o.draft_worker.empty() && (!o.serve || o.batch > 1 || o.draft != "dflash2" || o.draft_auto ||
+        o.draft_fallback == "mtp" || !o.layer_split.empty() || o.native_preset.empty())) {
+        std::fprintf(stderr, "--draft-worker needs single-slot --serve --native GGUF --draft dflash2 --draft-fallback none\n");
+        return 2;
+    }
+#endif
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
         o.tokens = {248045};
         o.max_new = 1;
@@ -16413,6 +16434,9 @@ int main(int argc, char** argv) {
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_DRAFT_WORKER)
+        strata::draft_ipc::Client remote;
+#endif
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
 #endif
@@ -16577,10 +16601,39 @@ int main(int argc, char** argv) {
                 use_df2 = false;
                 if (o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // the MTP drafts with its own window, not DFlash2's
             } else {
+#if defined(STRATA_DRAFT_WORKER)
+                if (!o.draft_worker.empty()) {
+                    namespace ipc = strata::draft_ipc;
+                    const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
+                    if (!strata::core::dflash2_causal_attention(mode ? mode : "", "q4_lite") ||
+                        !df2_solo || multi_gpu || o.batch > 1 || !o.draft_tap_block || df2.tree_mode() ||
+                        df2.tree16_mode() || df2.sparse_kv_enabled() || df2.head_native() || o.spec > 8 ||
+                        o.max_context > INT32_MAX - 8 || g.n_layers != 40 || g.n_embd != ipc::hidden ||
+                        g.n_vocab != ipc::vocab || df2.n_layers() != 5 || df2.mask_token() != 248077 ||
+                        df2.tap_layers() != std::vector<int>(ipc::layers.begin(), ipc::layers.end()) ||
+                        o.native_shards.size() != 1 || o.native_head_shards != o.native_shards ||
+                        (!o.embd_gguf.empty() && o.embd_gguf != o.native_preset)) {
+                        std::fprintf(stderr, "--draft-worker requires sequential Qwen4 block-input DFlash2 with a single GGUF trunk and spec <= 8\n");
+                        return 2;
+                    }
+                    try {
+                        auto identity = ipc::identify(o.native_shards.front(), o.draft_model, df2_vocab_path());
+                        if (identity.tokens.bytes != uint64_t(df2.n_draft_vocab()) * sizeof(int32_t))
+                            throw std::runtime_error("draft head size mismatch");
+                        remote.configure(o.draft_worker, identity);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "--draft-worker: %s\n", e.what());
+                        return 2;
+                    }
+                }
+#endif
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else {
                     sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
                         df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
+#if defined(STRATA_DRAFT_WORKER)
+                        remote.capture(taps, rows, pos0);
+#endif
                         return df2.context(taps, rows, pos0, e);
                     };
                     if (df2.sparse_kv_enabled()) {
@@ -25859,6 +25912,9 @@ int main(int argc, char** argv) {
             if (use_mtp && mtp.cell_floor_enabled())
                 mtp.set_cell_floor(resume > 0 && reread_to <= 0 ? kva_floors.floor_for(ids.data(), resume) : 0);
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_DRAFT_WORKER)
+            strata::draft_ipc::Client::Request remote_request{remote};
+#endif
             static R9700TeacherDumper r97_tdump;
             static bool r97_tdump_inited = false;
             if (use_df2 && !r97_tdump_inited) { r97_tdump.init((int) df2.tap_layers().size(), (int) g.n_embd); r97_tdump_inited = true; }
@@ -25866,6 +25922,12 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
                 df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+#if defined(STRATA_DRAFT_WORKER)
+                // DFlash2 proposals are deterministic. Only the target verifier samples, and it
+                // commits a proposal only while it matches the sampled token at that position.
+                if (req_df2 && !geni && !r97_tdump.active() && S_mtp >= 2 && S_mtp <= 8)
+                    remote.begin(idv, reread_to > 0 ? 0 : resume, int(o.max_context), S_mtp - 1, stop_req);
+#endif
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -26207,6 +26269,9 @@ int main(int argc, char** argv) {
                     if (use_df2) {
                         const float* tp = df2_win_taps((int) T, e);
                         if (tp == nullptr || !df2.context(tp, T, q, e)) return false;
+#if defined(STRATA_DRAFT_WORKER)
+                        remote.capture(tp, T, q);
+#endif
                         df2.note_rows(win.data(), T, q);
                     }
 #endif
@@ -29244,6 +29309,9 @@ int main(int argc, char** argv) {
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
+#if defined(STRATA_DRAFT_WORKER)
+                if (remote.active() || remote.failed()) return false;
+#endif
                 if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
                 if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
                     hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
@@ -29590,7 +29658,19 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
                     }
                 } else {
-                    if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                    if (tp == nullptr) return false;
+#if defined(STRATA_DRAFT_WORKER)
+                    if (remote.failed()) return df2.context(tp, a_ + 1, p, err);
+                    if (remote.active()) {
+                        // Keep the HIP fallback ring current while the worker proposes. The verifier owns sampling.
+                        if (!df2.context_async(tp, a_ + 1, p, err)) return false;
+                        bool handled = remote.propose(p + a_ + 1, outv[(size_t) a_], dd, pp);
+                        if (!df2.context_wait(err)) return false;
+                        if (remote.failed()) return true;
+                        if (!handled && !df2.draft_block_only(p + a_ + 1, outv[(size_t) a_], dd, pp, err)) return false;
+                    } else
+#endif
+                    if (!df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 }
                 tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 srv_have_tree = false;
@@ -30256,6 +30336,20 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+#if defined(STRATA_DRAFT_WORKER)
+                if (remote.failed() && !merged) {
+                    T = 1;
+                    chain_n = 0;
+                    from_sfx = false;
+                    sfx_pad = 0;
+                }
+                // Apply the request's recent acceptance only to ordinary worker proposals.
+                // Lookup, merged prompt and forced calibration windows have their own widths.
+                const bool adapt_worker = remote.adaptive() && req_df2 && draft_on && !first_window && !merged &&
+                                          !from_sfx && !chain_n && !win_forced && !gated_proposal && !srv_round_tree;
+                const int original_width = T;
+                if (adapt_worker) T = remote_request.limit(T);
+#endif
                 int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -30604,6 +30698,14 @@ int main(int argc, char** argv) {
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_DRAFT_WORKER)
+                if (remote.active()) {
+                    if (adapt_worker) remote_request.observe(T - 1, a);
+                    remote.verified(T, a + 1, std::chrono::duration<double, std::milli>(tw1 - tw0).count(),
+                                    adapt_worker ? original_width - T : 0);
+                    remote.capture(ver.tap_dev(), a + 1, p, window.data());
+                }
+#endif
                 if (use_df2) df2.note_rows(window.data(), a + 1, p);
                 if (ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
                     const int sel_row = srv_round_tree ? srv_tree_path[(size_t) a] : a;
@@ -30851,6 +30953,10 @@ int main(int argc, char** argv) {
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#if defined(STRATA_DRAFT_WORKER)
+            remote_request.completed = std::strcmp(finish, "stop") == 0 || std::strcmp(finish, "length") == 0 ||
+                                       std::strcmp(finish, "hold") == 0;
+#endif
             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this

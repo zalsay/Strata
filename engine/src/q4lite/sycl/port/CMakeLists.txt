@@ -173,6 +173,17 @@ if(Q4LITE_SYCL)
   add_executable(strata-q4-lite q4_main.cpp)
   target_compile_definitions(strata-q4-lite PRIVATE Q4LITE_VERSION="${Q4LITE_VERSION}")
   target_link_libraries(strata-q4-lite PRIVATE q4lite_gpu)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(strata-dflash2-worker EXCLUDE_FROM_ALL
+      q4_dflash2_worker.cpp
+      ${_sy_kc}/native_mmvq.dp.cpp
+      ${_sy_kc}/iq_kernels.dp.cpp)
+    target_include_directories(strata-dflash2-worker PRIVATE ${engine_root}/third_party/ggml)
+    target_compile_options(strata-dflash2-worker PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(strata-dflash2-worker PRIVATE -Wl,--gc-sections)
+    target_link_libraries(strata-dflash2-worker PRIVATE q4lite_gpu)
+  endif()
 else()
   set(CMAKE_CUDA_ARCHITECTURES ${Q4LITE_CUDA_ARCH})
   set(CMAKE_CUDA_STANDARD 17)
