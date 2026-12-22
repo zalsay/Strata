@@ -1,0 +1,9 @@
+- insert:
+    - id: agent-decision
+      name: /path/to/dsh-app/decision/agent-loop.mjs
+      config:
+        provider: magpie
+        model: your-model-id
+        backend: jev
+        testPrefix: '[Jev]'
+        timeoutMs: 8000
