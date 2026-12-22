@@ -95,7 +95,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #if defined(__linux__)
 #include "strata/core/draft_worker.hpp"
 #include "strata/core/pd_pipeline.hpp"
-#include "strata/core/pd_ring.hpp"
+#include "strata/core/pd_mirror.hpp"
 #endif
 #include "strata/core/serve_stop_bound.hpp"
 #include "strata/spec/window_rule.hpp"
@@ -9169,6 +9169,9 @@ int main(int argc, char **argv) try {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+#if defined(__linux__)
+        strata::core::PdBase pd_base;
+#endif
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
@@ -11911,7 +11914,7 @@ int main(int argc, char **argv) try {
                 }
                 strata::core::SessionFileIdentity id;
 #if defined(__linux__)
-                strata::core::PdRing ring;
+                strata::core::PdHandover handover;
                 const bool pd = strata::core::PdRing::enabled(path);
 #else
                 constexpr bool pd = false;
@@ -11923,12 +11926,8 @@ int main(int argc, char **argv) try {
                     }
 #if defined(__linux__)
                     if (pd) {
-                        if (save) throw std::runtime_error("PD direction mismatch");
-                        ring.check(df2);
-                        ring.read(path, o.max_context);
-                        std::fprintf(stderr, "PD model %llx config %llx, DFlash2 %zu rows, %zu bytes in %.2f ms\n",
-                                     (unsigned long long) id.model, (unsigned long long) id.config, ring.rows.size(), ring.bytes(), ms());
-                        id.config = ring.fingerprint(id.config, o.draft_model, df2_vocab_file);
+                        handover.begin(path, save, false, pd_base, live_ok && live_imgs.empty(), live,
+                                       df2, o.max_context, o.draft_model, df2_vocab_file, id);
                     }
 #endif
                 } catch (const std::bad_alloc&) {
@@ -11977,7 +11976,9 @@ int main(int argc, char **argv) try {
                         };
                         std::vector<ConvCheckpoint> disk_checks;
                         std::string why;
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
+                        // HIP only appends to the live mirror. Leave the rewind checkpoints on SYCL.
+                        const std::vector<ConvCheckpoint> no_checks;
+                        if (!strata::core::session_save_checkpoints(pd ? no_checks : checks, sl, admit, disk_checks, why)) {
                             refuse(why, strata::core::SessionError::memory);
                             continue;
                         }
@@ -11992,6 +11993,12 @@ int main(int argc, char **argv) try {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
+#if defined(__linux__)
+                        if (pd && !handover.trim(sources, ss, g, err)) {
+                            refuse(err);
+                            continue;
+                        }
+#endif
                         capture_ms = ms();
                         strata::core::SessionWriteOptions wo;
                         wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
@@ -12009,6 +12016,9 @@ int main(int argc, char **argv) try {
                         refuse("not enough RAM to save the session", strata::core::SessionError::memory);
                         continue;
                     }
+#if defined(__linux__)
+                    if (pd) pd_base = handover.next;
+#endif
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
@@ -12054,20 +12064,15 @@ int main(int argc, char **argv) try {
                         refuse("a layer split's image restored as a single session");
                         continue;
                     }
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err)) {
+                    const bool valid =
+#if defined(__linux__)
+                        pd ? handover.prepare(image, ss, g, live, cvec_cached, err) :
+#endif
+                        strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err);
+                    if (!valid) {
                         refuse(err);
                         continue;
                     }
-#if defined(__linux__)
-                    if (pd) {
-                        try {
-                            ring.prepare(image.live.ids);
-                        } catch (const std::exception& e) {
-                            refuse(e.what());
-                            continue;
-                        }
-                    }
-#endif
                     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, [&] {
                                                                                  dpct::get_current_device()
@@ -12081,8 +12086,17 @@ int main(int argc, char **argv) try {
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
-                        strata::core::ConversationRestore::restored) {
+                    strata::core::ConversationRestore restored;
+#if defined(__linux__)
+                    if (handover.skip) {
+                        dpct::get_current_device().queues_wait_and_throw();
+                        restored = handover.restore(image, ss, g, err);
+                    } else
+#endif
+                    {
+                        restored = strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err);
+                    }
+                    if (restored != strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
                         std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
@@ -12093,11 +12107,17 @@ int main(int argc, char **argv) try {
                         return 1;
                     }
 #if defined(__linux__)
-                    if (pd) ring.install(df2);
+                    if (pd) handover.ring.install(df2);
+                    pd_base = handover.next;
 #endif
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
-                    checks = std::move(image.checkpoints);
+#if defined(__linux__)
+                    // An exact append keeps all previous checkpoints valid. Prefer
+                    // the new turn boundary when HIP supplied a deeper one.
+                    if (!handover.delta || !image.checkpoints.empty())
+#endif
+                        checks = std::move(image.checkpoints);
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
                     live_ok = true;
@@ -12792,6 +12812,9 @@ int main(int argc, char **argv) try {
                 sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+#if defined(__linux__)
+            if (!from_live || size_t(read_from) != pd_base.tokens) pd_base = {};
+#endif
             conversations.limit_reuse(read_from);
             pp_total = n;
             pp_from = read_from;

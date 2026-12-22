@@ -12,6 +12,8 @@ Opt-in, in the run config (nothing changes without it):
     prefill_gpu / decode_gpu   the card of each engine, numbered within its backend (required, different cards)
     min_prompt_tokens          hand a request over only when the decode engine would read at least this many new tokens
                                itself (default 2048); a shorter tail is read by the decode engine in place
+    mirror_min_tokens          HIP/SYCL pipeline only: mirror the committed text session after decode and run
+                               an exact continuation of at least this many new prefill tokens on HIP (off if absent)
     dir                        where the session files go (default /dev/shm when it has room, else the temp folder)
     shared_arena               true (default): one copy of the experts in RAM for both engines (Linux, a file in /dev/shm
                                when the experts fit there); false: each engine keeps its own copy; a path: that file
@@ -36,7 +38,8 @@ import threading
 import time
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
-KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args", "pipeline"}
+KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args",
+              "pipeline", "mirror_min_tokens"}
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
     "--layer-split": "an engine of the split runs on one card",
     "--split-device": "an engine of the split runs on one card",
@@ -90,6 +93,11 @@ def split_spec(cfg: dict) -> dict | None:
         if type(chunk) is not int or not 256 <= chunk <= 8192 or chunk % 256:
             raise SplitConfigError("pipeline chunk must be a multiple of 256 from 256 to 8192")
         out["pipeline"] = (layers, chunk)
+    if "mirror_min_tokens" in raw:
+        minimum = raw["mirror_min_tokens"]
+        if "pipeline" not in out or type(minimum) is not int or minimum < 1:
+            raise SplitConfigError("mirror_min_tokens needs a HIP/SYCL pipeline and a positive integer")
+        out["mirror_min_tokens"] = minimum
     n = raw.get("min_prompt_tokens", MIN_TOKENS)
     if isinstance(n, bool) or not isinstance(n, int) or n < 0:
         raise SplitConfigError(f'"split_serve": "min_prompt_tokens" must be a number of tokens (0 or more), not {n!r}')
@@ -227,7 +235,7 @@ class SplitEngine:
     PROPAGATE = {"silence_s", "gpu_busy"}
 
     def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
-                 arena_file: str | None = None, say=print, pipeline=None):
+                 arena_file: str | None = None, say=print, pipeline=None, mirror_min_tokens=None):
         d = self.__dict__
         d["prefill"], d["decode"] = prefill, decode
         d["cur"] = decode                      # the engine the request is on now (progress, last)
@@ -235,6 +243,10 @@ class SplitEngine:
         d["work_dir"] = work_dir or tempfile.mkdtemp(prefix="strata-split-")
         d["arena_file"] = arena_file
         d["pipeline"] = pipeline
+        d["mirror_min_tokens"] = mirror_min_tokens
+        d["mirrored"] = 0
+        d["mirror_thread"] = None
+        d["mirror_closing"] = False
         d["say"] = say
         d["held"] = []                         # the tokens the decode engine's session holds (an estimate: ids + answer)
         d["seq"] = 0
@@ -243,6 +255,9 @@ class SplitEngine:
         d["lock"] = threading.Lock()
         d["stats"] = {"requests": 0, "handed_over": 0, "fallbacks": 0, "short": 0, "bytes": 0, "prefill_ms": 0.0,
                       "save_ms": 0.0, "restore_ms": 0.0, "last": None}
+
+        if mirror_min_tokens:
+            d["stats"].update(mirrors=0, mirror_failures=0, mirror_bytes=0, mirror_last=None, continuations=0)
 
     # ---- attribute plumbing
     def __getattr__(self, name):
@@ -322,10 +337,22 @@ class SplitEngine:
         s = dict(self.stats)
         s.update(prefill_alive=bool(self.prefill.alive()), decode_alive=bool(self.decode.alive()),
                  min_prompt_tokens=self.min_tokens)
+        if self.mirror_min_tokens:
+            pending = self.mirror_thread
+            s.update(mirror_min_tokens=self.mirror_min_tokens, mirrored_tokens=self.mirrored,
+                     mirror_busy=bool(pending and pending.is_alive()))
         return s
 
     # ---- life cycle
+    def _join_mirror(self):
+        thread = self.mirror_thread
+        if thread is not None:
+            thread.join()
+            self.mirror_thread = None
+
     def restart(self, tries: int = 3):
+        self._join_mirror()
+        self.mirrored = 0
         errors = {}
         for name, e in (("decode", self.decode), ("prefill", self.prefill)):      # one at a time: the arena fills once
             if e.alive():
@@ -341,11 +368,17 @@ class SplitEngine:
         self.__dict__["held"] = []
 
     def unload(self):
+        self._join_mirror()
+        self.mirrored = 0
         for e in (self.prefill, self.decode):
             e.unload()
         self.__dict__["held"] = []
 
     def close(self):
+        with self.lock:
+            self.mirror_closing = True
+        self._join_mirror()
+        self.mirrored = 0
         err = None
         for e in (self.prefill, self.decode):
             try:
@@ -412,10 +445,14 @@ class SplitEngine:
                 box["e"] = e
         th = threading.Thread(target=run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(HEARTBEAT_S)
-            if th.is_alive():
-                yield None
+        try:
+            while th.is_alive():
+                th.join(HEARTBEAT_S)
+                if th.is_alive():
+                    yield None
+        finally:
+            # Even a disconnected client must release the engine pipe in step.
+            th.join()
         if "e" in box:
             raise box["e"]
         return box.get("r")
@@ -491,18 +528,71 @@ class SplitEngine:
                 thread.join()
             shutil.rmtree(directory, ignore_errors=True)
 
-    def _hand_over(self, ids, cancel, rec: dict):
+    def _session_path(self, kind=""):
+        self.seq += 1
+        return os.path.join(self.work_dir, f"handover-{kind}{os.getpid()}-{self.seq}.session")
+
+    @staticmethod
+    def _remove_session(path):
+        for file in (path, path + ".df2"):
+            try:
+                os.unlink(file)
+            except OSError:
+                pass
+
+    def _mirror(self, base, tokens):
+        """After DONE, copy the decode engine's committed state while the client handles the reply."""
+        started = time.monotonic()
+        path = self._session_path("delta-" if base else "mirror-")
+        try:
+            saved = self.decode.session_file("save", path)
+            committed = saved["tokens"]
+            # The last sampled token can still be outside the verifier's KV.
+            if not base < committed <= len(tokens):
+                raise ValueError("unexpected committed token count")
+            restored = self.prefill.session_file("restore", path)
+            if restored["tokens"] != committed:
+                raise ValueError("incomplete mirror restore")
+            size = saved["bytes"] + os.path.getsize(path + ".df2")
+            ms = (time.monotonic() - started) * 1000
+            self.stats["mirrors"] += 1
+            self.stats["mirror_bytes"] += size
+            self.stats["mirror_last"] = dict(tokens=committed, base=base, bytes=size, ms=round(ms, 1),
+                                             save_ms=saved["ms"], restore_ms=restored["ms"])
+            self.held = tokens[:committed]
+            self.mirrored = committed
+            self.say(f"[PD] SYCL to HIP: base {base}, committed {committed}, {size / 2**20:.1f} MiB in {ms:.1f} ms")
+        except Exception as error:
+            # The just-finished reply was already committed. Only disable the next reuse.
+            self.stats["mirror_failures"] += 1
+            self.say(f"[PD] mirror unavailable: {error}")
+        finally:
+            self._remove_session(path)
+
+    def _start_mirror(self, base):
+        with self.lock:
+            if self.mirror_closing or not self.prefill.alive() or not self.decode.alive() or self.healing:
+                return
+            thread = threading.Thread(target=self._mirror, args=(base, self.held), name="pd-mirror", daemon=True)
+            try:
+                thread.start()
+                self.mirror_thread = thread
+            except RuntimeError as error:
+                self.stats["mirror_failures"] += 1
+                self.say(f"[PD] mirror thread unavailable: {error}")
+
+    def _hand_over(self, ids, cancel, rec: dict, base=0):
         """Prefill engine reads the prompt, saves the session; the decode engine restores it.  Yields keep-alives.
         rec['ok'] is True when the decode engine now holds the prompt's first n-1 tokens."""
         from serve.server import EngineDied, SessionRefused
         P, D = self.prefill, self.decode
         n = len(ids)
-        self.__dict__["seq"] += 1
-        path = os.path.join(self.work_dir, f"handover-{os.getpid()}-{self.seq}.session")
+        path = self._session_path("delta-" if base else "")
         rec.update(ok=False)
         t0 = time.monotonic()
         self.__dict__["cur"] = P
         try:
+            previous = P.last
             try:
                 for _ in P.generate(ids, 0, {}, cancel, prefill_only=True):
                     yield None
@@ -514,9 +604,20 @@ class SplitEngine:
                 return
             p_last = dict(P.last or {})
             rec["prefill_ms"] = (time.monotonic() - t0) * 1000.0
+            if base:
+                if (P.last is previous or p_last.get("reused") != base or
+                        p_last.get("finish") not in ("length", "prefill")):
+                    self.say("[PD] HIP could not resume the committed prefix")
+                    return
+                # GEN 0 reports the prompt size including the last token reserved for decode.
+                p_last["prompt_read"] = n - 1 - base
+                rec["base"] = base
             rec["p_last"] = p_last
             try:
                 saved = yield from self._wait(lambda: P.session_file("save", path))
+                if base and saved["tokens"] != n - 1:
+                    self.say("[PD] HIP did not commit the complete prompt prefix")
+                    return
                 if cancel.is_set():
                     return
                 self.__dict__["cur"] = D
@@ -538,14 +639,10 @@ class SplitEngine:
             if not rec["ok"]:
                 self.say(f"[strata] split: the decode engine restored {restored['tokens']} tokens, not the {n - 1} the "
                          "prompt needs; it reads the rest itself")
-                rec["ok"] = restored["tokens"] > 0
+                rec["ok"] = not base and restored["tokens"] > 0
         finally:
             self.__dict__["cur"] = D
-            for file in (path, path + ".df2"):
-                try:
-                    os.unlink(file)
-                except OSError:
-                    pass
+            self._remove_session(path)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         D = self.decode
@@ -553,16 +650,39 @@ class SplitEngine:
         st = self.stats
         st["requests"] += 1
         rec: dict = {}
-        use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
+        # The service owns one FIFO. Join the previous export before either engine
+        # sees another command, even for a short prompt or a change of conversation.
+        pending = self.mirror_thread
+        if pending is not None:
+            started = time.monotonic()
+            while pending.is_alive():
+                pending.join(HEARTBEAT_S)
+                if pending.is_alive():
+                    yield None
+            self._join_mirror()
+            st["mirror_wait_ms"] = round((time.monotonic() - started) * 1000, 1)
+        if cancel.is_set():
+            return
+        if self.mirror_min_tokens and not self.prefill.alive():
+            self.heal()
+        base = self.mirrored
+        self.mirrored = 0
+        if base and (embeddings is not None or not self.prefill.alive() or
+                     len(ids) <= base or ids[:base] != self.held):
+            base = 0
+        if base:
+            use = len(ids) - 1 - base >= self.mirror_min_tokens
+        else:
+            use = embeddings is None and self.wants_handover(ids)[0]
         if not use:
             st["short"] += 1
         if use:
             if not self.prefill.alive():
                 self.heal()
-            if self.pipeline:
+            if self.pipeline and not base:
                 yield from self._pipeline(ids, cancel, rec)
             else:
-                yield from self._hand_over(ids, cancel, rec)
+                yield from self._hand_over(ids, cancel, rec, base)
             if cancel.is_set():
                 self.__dict__["held"] = []
                 return
@@ -573,7 +693,11 @@ class SplitEngine:
                 st["save_ms"] += rec["save_ms"]
                 st["restore_ms"] += rec["restore_ms"]
                 self.__dict__["held"] = ids[:len(ids) - 1]
+                if base:
+                    st["continuations"] += 1
+                    base = len(ids) - 1
             else:
+                base = 0
                 st["fallbacks"] += 1
         self.__dict__["cur"] = D
         produced: list[int] = []
@@ -595,8 +719,16 @@ class SplitEngine:
             if D.last is not previous and D.last:
                 if not cancel.is_set() and D.last.get("finish") != "nonfinite":
                     self.__dict__["held"] = ids + produced
+                sync = (self.mirror_min_tokens and self.held and embeddings is None and
+                        D.last.get("finish") in ("stop", "length"))
+                if base and D.last.get("reused") != base:
+                    base = 0
                 if rec.get("ok"):
                     self._account(ids, rec)
+                elif self.mirror_min_tokens:
+                    st["last"] = None
+                if sync:
+                    self._start_mirror(base)
 
     def _account(self, ids, rec: dict) -> None:
         """The figures of the engine's last DONE, as the whole request: the prefill engine's read, the file steps and the
@@ -619,12 +751,14 @@ class SplitEngine:
         if rec.get("pipeline"):
             last.update(split_pipeline_layers=self.pipeline[0], split_pipeline_chunk=self.pipeline[1],
                         split_state_bytes=rec["state_bytes"])
+        if rec.get("base"):
+            last.update(split_mirror_base=rec["base"], split_prefill_read=p_read)
         D.last = last
         self.stats["last"] = {k: last[k] for k in last if k.startswith("split_")}
         if rec.get("pipeline"):
             self.say(f"[strata] pipeline: {len(ids) - 1} tokens in {rec['prefill_ms'] / 1000:.2f} s, "
                      f"{rec['state_bytes'] / 2**20:.1f} MiB prefix, decode reused {last_reused} tokens")
             return
-        self.say(f"[strata] split: prompt {len(ids)} tokens read on the prefill card in {rec['prefill_ms'] / 1000:.1f} s, "
+        self.say(f"[strata] split: {p_read} prompt tokens read on the prefill card in {rec['prefill_ms'] / 1000:.1f} s, "
                  f"session {rec['bytes'] / 2**20:.0f} MiB saved in {rec['save_ms'] / 1000:.2f} s and restored in "
                  f"{rec['restore_ms'] / 1000:.2f} s; the decode card makes the answer")

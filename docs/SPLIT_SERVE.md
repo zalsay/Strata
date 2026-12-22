@@ -163,6 +163,44 @@ prefill capacity. Check both engine logs for `PD pipeline` timings and the serve
 tokens reused at decode. The reported prompt time includes the final state transfer. Remove `pipeline`
 to return to the sequential handover.
 
+### Mirror one conversation for HIP continuations (opt-in)
+
+With the HIP/SYCL pipeline above, set a separate threshold for the new part of a turn.
+Use matching builds with DFlash2 and resident, linear INT8 KV on both cards. HIP runs
+all 40 layers on a continuation. After the 16-layer example above, extend its profile
+before writing `pd.json`. This 780M configuration keeps the first 4,096 experts and
+uses the next 3,584 slots for layers 16–39.
+
+```python
+profile = Path("hip-40-prefix-first.bin").resolve()
+ranked = pairs + [(layer, expert) for expert in range(256) for layer in range(16, 40)]
+make_profile.write_profile(profile, ranked, n_expert=256)
+args = hip["user_args"]
+args[args.index("--expert-profile") + 1] = str(profile)
+args[args.index("--expert-cache") + 1] = "7680"
+sycl["split_serve"]["mirror_min_tokens"] = 512
+```
+
+A cold long prompt still uses both stages. After SYCL finishes decoding, the server
+copies the committed session to HIP in the background. The next request waits for
+that transfer if it is still running. An exact token prefix with at least 512 new
+prefill tokens in this example sends just the new work to HIP. SYCL reads the last
+prompt token and generates the reply. Short continuations stay on SYCL. The server
+handles one request at a time. The copy can overlap tool work on the client.
+
+Each subsequent transfer carries changed KV pages, the current recurrent state
+and the DFlash2 window. SYCL keeps its rewind checkpoints locally. HIP can send
+a new turn checkpoint with its prompt. Both engines check the previous transfer
+identity. A changed prefix, restart or refused transfer drops the mirror. The next
+completed text response can establish a fresh one.
+
+In `/metrics`, check `live.split_serve`. `mirror_last` reports the base and committed
+token counts, bytes and time for the last successful SYCL-to-HIP transfer.
+`mirror_wait_ms` shows how long the next request waited for that copy.
+`continuations` counts successful HIP continuations. When the last request used HIP,
+`last.split_mirror_base` and `last.split_prefill_read` show reused and newly read
+tokens. Remove `mirror_min_tokens` to disable mirroring.
+
 ### Reuse the Arc prompt workspace for decode experts
 
 For Q4 Lite with native GGUF weights, enable this in the SYCL configuration before writing the file.

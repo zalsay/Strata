@@ -10688,6 +10688,8 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                     else:
                         role_exe = os.path.abspath(os.path.join(rc.get("cwd") or ".", role_exe))
                 rc.setdefault("env", {})["STRATA_PD_DIR"] = work
+                if spec.get("mirror_min_tokens") and role == "prefill":
+                    rc["env"]["STRATA_PD_MIRROR"] = "1"
             if arena:
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
@@ -10704,7 +10706,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         shutil.rmtree(work, ignore_errors=True)
         raise
     return sp.SplitEngine(engines["prefill"], engines["decode"], min_tokens=spec["min_prompt_tokens"], work_dir=work,
-                          arena_file=arena, pipeline=spec.get("pipeline"))
+                          arena_file=arena, pipeline=spec.get("pipeline"), mirror_min_tokens=spec.get("mirror_min_tokens"))
 
 
 def arch_from_tokenizer(arch, pre):

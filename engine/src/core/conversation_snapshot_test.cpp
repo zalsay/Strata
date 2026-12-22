@@ -1,5 +1,8 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include "strata/core/pd_mirror.hpp"
+#endif
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
@@ -166,6 +169,75 @@ struct Fixture {
 bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
+
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+void mirror_continuation() {
+    Fixture f(kKvInt8, 0);
+    auto& g = f.g;
+    g.n_layers = 4;
+    g.ssm_state_size = 2;
+    g.ssm_v_heads = 2;
+    g.ssm_conv_channels = 8;
+    SessionState ss;
+    ss.max_cells = f.state.max_cells;
+    ss.qsa_states = &f.state;
+    ss.layer_hi = g.n_layers;
+    ss.gdn_alloc = g.n_gdn_layers();
+    ss.qsa_alloc = g.n_qsa_layers();
+    ConversationStateSizes z;
+    std::string err;
+    check(conversation_state_sizes(g, z, err), "mirror running state sizes");
+    auto init = [&](auto*& ptr, size_t bytes) {
+        f.alloc(ptr, bytes);
+        cuda_check(cudaMemset(ptr, 31, bytes));
+    };
+    init(ss.gdn_state, z.gdn);
+    init(ss.ple_hist, z.ple);
+    init(f.state.idx_tail, z.tail);
+    init(f.state.idx_dead, z.dead);
+    init(f.state.idx_block_pos, z.block_pos);
+    f.fill(8);
+    const std::vector<int32_t> ids(65, 42);
+    const ConversationView view{ids, {}, {}, false};
+    SavedConversation expected;
+    check(snap_save(expected, view, ss, g, nullptr, err), "capture original mirror");
+    // Full restore, including the moving spare index row, is the reference for every append.
+    check(conversation_snapshot_restore(expected, ss, g, nullptr, err) == ConversationRestore::restored,
+          "restore full mirror");
+    check(snap_save(expected, view, ss, g, nullptr, err), "capture restored mirror");
+    const auto dir = std::filesystem::temp_directory_path() / ("strata-mirror-" + std::to_string(getpid()));
+    check(std::filesystem::create_directory(dir), "create private mirror test directory");
+    const auto path = (dir / "delta.session").string();
+    for (size_t base : {56, 57, 58, 59, 64}) {
+        PdHandover transfer;
+        transfer.delta = true;
+        transfer.skip = base / 4 * 4;
+        transfer.ring.header.tokens = ids.size();
+        transfer.ring.header.ids_hash = PdRing::token_hash(ids);
+        SavedConversation meta, delta, actual;
+        std::vector<SessionKvSource> sources;
+        check(conversation_snapshot_sources(meta, sources, view, ss, g, nullptr, err) &&
+              transfer.trim(sources, ss, g, err), "stream the changed pages");
+        size_t bytes = 0;
+        const SessionFileIdentity identity{1, 2};
+        check(session_file_write(path, meta, sources, identity, bytes, err) &&
+              session_file_read(path, identity, delta, bytes, err), "read the partial mirror");
+        check(delta.kv[0].cells == expected.kv[0].cells - int64_t(transfer.skip), "only changed KV pages");
+        std::vector<int32_t> prefix(ids.begin(), ids.begin() + base);
+        prefix.back()++;
+        check(!transfer.prepare(delta, ss, g, prefix, false, err), "reject an edited prefix");
+        prefix.back()--;
+        f.fill_after(99, base);
+        cuda_check(cudaDeviceSynchronize());
+        check(transfer.prepare(delta, ss, g, prefix, false, err) &&
+              transfer.restore(delta, ss, g, err) == ConversationRestore::restored, "apply the partial mirror");
+        check(snap_save(actual, view, ss, g, nullptr, err) && equal(actual.kv[0], expected.kv[0]),
+              "delta and full restore agree on all pages, scales and index rows");
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+#endif
 
 void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
     Fixture main(fmt,1,true), draft(fmt,2,true);
@@ -584,6 +656,9 @@ void full_session(int fmt, int mode, int experts) {
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    mirror_continuation();
+#endif
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

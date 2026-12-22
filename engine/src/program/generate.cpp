@@ -147,7 +147,7 @@
 #define STRATA_DRAFT_WORKER 1
 #include "strata/core/draft_worker.hpp"
 #include "strata/core/pd_pipeline.hpp"
-#include "strata/core/pd_ring.hpp"
+#include "strata/core/pd_mirror.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #endif
 #include "strata/core/r9700_q4_draft.hpp"
@@ -18273,6 +18273,9 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+#if defined(STRATA_DRAFT_WORKER)
+        strata::core::PdBase pd_base;
+#endif
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -26779,7 +26782,7 @@ int main(int argc, char** argv) {
                 }
                 strata::core::SessionFileIdentity id;
 #if defined(STRATA_DRAFT_WORKER)
-                strata::core::PdRing ring;
+                strata::core::PdHandover handover;
                 const bool pd = strata::core::PdRing::enabled(path);
 #else
                 constexpr bool pd = false;
@@ -26791,14 +26794,8 @@ int main(int argc, char** argv) {
                     }
 #if defined(STRATA_DRAFT_WORKER)
                     if (pd) {
-                        if (!save) throw std::runtime_error("PD direction mismatch");
-                        ring.check(df2);
-                        if (!live_ok || !live_imgs.empty()) throw std::runtime_error("PD needs a complete text session");
-                        ring.capture(df2, live);
-                        ring.write(path);
-                        std::fprintf(stderr, "PD model %llx config %llx, DFlash2 %zu rows, %zu bytes in %.2f ms\n",
-                                     (unsigned long long) id.model, (unsigned long long) id.config, ring.rows.size(), ring.bytes(), ms());
-                        id.config = ring.fingerprint(id.config, o.draft_model, df2_vocab_path());
+                        handover.begin(path, save, true, pd_base, live_ok && live_imgs.empty(), live,
+                                       df2, o.max_context, o.draft_model, df2_vocab_path(), id);
                     }
 #endif
                 } catch (const std::bad_alloc&) {
@@ -26880,6 +26877,12 @@ int main(int argc, char** argv) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
+#if defined(STRATA_DRAFT_WORKER)
+                        if (pd && !handover.trim(sources, ss, g, err)) {
+                            refuse(err);
+                            continue;
+                        }
+#endif
                         capture_ms = ms();
                         strata::core::SessionWriteOptions wo;
                         wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
@@ -26897,6 +26900,9 @@ int main(int argc, char** argv) {
                         refuse("not enough RAM to save the session", strata::core::SessionError::memory);
                         continue;
                     }
+#if defined(STRATA_DRAFT_WORKER)
+                    if (pd) pd_base = handover.next;
+#endif
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
@@ -26939,7 +26945,12 @@ int main(int argc, char** argv) {
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err)) {
+                    const bool valid =
+#if defined(STRATA_DRAFT_WORKER)
+                        pd ? handover.prepare(image, ss, g, live, cvec_cached, err) :
+#endif
+                        strata::core::conversation_snapshot_validate(image, ss, g, session_draft, err);
+                    if (!valid) {
                         refuse(err);
                         continue;
                     }
@@ -26967,8 +26978,21 @@ int main(int argc, char** argv) {
                     sample_main_kv_stream(false);
                     const auto kv_post_file_restore = strata::program::kv_stream_telemetry::make_scope_exit(
                         [&] { sample_main_kv_stream(false); });
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
-                        strata::core::ConversationRestore::restored) {
+                    strata::core::ConversationRestore restored;
+#if defined(STRATA_DRAFT_WORKER)
+                    if (handover.skip) {
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            std::printf("FATAL synchronizing before PD restore failed\n");
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                        restored = handover.restore(image, ss, g, err);
+                    } else
+#endif
+                    {
+                        restored = strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err);
+                    }
+                    if (restored != strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
                         std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
@@ -26978,6 +27002,10 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return 1;
                     }
+#if defined(STRATA_DRAFT_WORKER)
+                    if (pd) handover.ring.install(df2);
+                    pd_base = handover.next;
+#endif
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
@@ -27613,6 +27641,14 @@ int main(int argc, char** argv) {
                         from_live = false;
                     }
             }
+#if defined(STRATA_DRAFT_WORKER)
+            if (req_prefill_only && req_pipeline.empty() && std::getenv("STRATA_PD_MIRROR") &&
+                (!from_live || !pd_base.tokens || size_t(resume) != pd_base.tokens)) {
+                std::printf("ERR PD prefill needs the exact committed prefix\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             // STRATA_SLOT_CKPT_MOVE: a turn checkpoint a batch admission moved into its slot is still one of the main
             // session's while the main session holds its tokens (the cells below it are the ones it was taken over):
             // it is restored there as one of `checks` would be (lent_slot: the slot that keeps it).  moved_in: the length
@@ -29201,6 +29237,9 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+#if defined(STRATA_DRAFT_WORKER)
+            if (!from_live || size_t(read_from) != pd_base.tokens) pd_base = {};
+#endif
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).

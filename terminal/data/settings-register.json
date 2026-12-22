@@ -12143,6 +12143,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DRAFT_WORKER_ADAPT",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/draft_worker.hpp",
+     "line": 109,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 8912,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SPLIT_SERVE.md:104"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Set to 1 to adapt the draft length to recent acceptance on the draft worker or SYCL engine.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DUMMY_NODES",
    "backends": [
     "cuda-hip"
@@ -60279,6 +60316,68 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PD_DIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/pd_pipeline.hpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/pd_ring.hpp",
+     "line": 40,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Private session and pipeline directory set by the split server for HIP and SYCL.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PD_MIRROR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 27645,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Internal HIP prefill guard set by the split server for mirror_min_tokens. Requires an exact live prefix for continuations.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PEER_AUTONOMOUS",
    "backends": [
     "cuda-hip"
@@ -87018,6 +87117,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_REVERSE_SOCKET",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 8914,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Socket for a HIP DFlash2 draft worker serving a SYCL verifier.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RING_BYTES",
    "backends": [
     "cuda-hip",
@@ -96601,6 +96728,37 @@
    "status": "research",
    "owner": "sycl",
    "note": "Profiling switch of the prompt path's expert copy: the value 0 changes what happens when no copy-engine queue could be made (sycl/src/prefill/prefill.cpp:1350); STRATA_COPY_ENGINE=0 turns the copy engine itself off. Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_PREFILL_RECLAIM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2594,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SPLIT_SERVE.md:212",
+    "docs/SPLIT_SERVE.md:224"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Set to 1 to reuse the Q4 Lite SYCL prompt workspace for decode experts with a fixed prefill chunk.",
    "retire_after": "",
    "retired_in": ""
   },

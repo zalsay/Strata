@@ -52,6 +52,18 @@ class Config(unittest.TestCase):
             with self.assertRaises(SplitConfigError):
                 check_cfg(cfg, split_spec(cfg))
 
+    def test_mirror_requires_pipeline_and_positive_token_threshold(self):
+        cfg = {"backend": "sycl", "pd_prefill": {"backend": "hip", "exe": "p", "args": []},
+               "split_serve": {"prefill_gpu": 0, "decode_gpu": 0, "mirror_min_tokens": 512}}
+        with self.assertRaises(SplitConfigError):
+            split_spec(cfg)
+        cfg["split_serve"]["pipeline"] = {"layers": 16, "chunk": 4096}
+        self.assertEqual(split_spec(cfg)["mirror_min_tokens"], 512)
+        for value in (True, 0, -1, 2.5, "8", None):
+            cfg["split_serve"]["mirror_min_tokens"] = value
+            with self.assertRaises(SplitConfigError):
+                split_spec(cfg)
+
     def test_mistakes_are_said(self):
         bad = [{"split_serve": 1}, {"split_serve": {"prefill_gpu": 0}}, {"split_serve": {"prefill_gpu": 1, "decode_gpu": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": -1}}, {"split_serve": {"prefill_gpu": True, "decode_gpu": 1}},
@@ -263,6 +275,122 @@ class Handover(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
         self.run_one(ids + out + list(range(321)))
         self.assertEqual(len(self.p.log), 1)
+
+    def enable_mirror(self):
+        self.e = SplitEngine(self.p, self.d, min_tokens=256, work_dir=self.dir, say=self.said.append,
+                             pipeline=(16, 256), mirror_min_tokens=32)
+        self.addCleanup(self.e.close)
+        generate = self.p.generate
+
+        def producer(*args, **kw):
+            if kw.get("pipeline"):
+                seq = kw["pipeline"][0]
+                with open(os.path.join(self.dir, f"pipe-{seq}", "prefix.session"), "wb") as f:
+                    f.write(b"prefix")
+            yield from generate(*args, **kw)
+
+        self.p.generate = producer
+        save = self.d.session_file
+
+        def session(action, path):
+            if action == "save":
+                with open(path + ".df2", "wb") as f:
+                    f.write(b"ring")
+            return save(action, path)
+
+        self.d.session_file = session
+
+    def test_mirror_pipeline_then_committed_tail_and_short_turn(self):
+        self.enable_mirror()
+        prompt = list(range(600))
+        answer = self.run_one(prompt)
+        self.e._join_mirror()
+        self.assertEqual(self.e.last["split_pipeline_layers"], 16)
+        self.assertEqual(self.e.held, prompt + answer[:-1])
+        self.assertEqual(self.p.session, self.d.session)
+        follow = prompt + answer + list(range(32))
+        answer = self.run_one(follow)
+        self.e._join_mirror()
+        self.assertEqual(self.e.last["split_prefill_read"], 32)
+        self.assertEqual(self.e.last["split_mirror_base"], 602)
+        self.assertEqual(self.e.stats["mirror_last"]["base"], len(follow) - 1)
+        self.assertEqual(self.d.log[-1], ("generate", len(follow), len(follow) - 1))
+        self.assertEqual(self.p.session, self.d.session)
+        self.run_one(follow + answer + [1, 2])
+        self.e._join_mirror()
+        self.assertEqual(len(self.p.log), 2)
+        self.assertEqual(self.p.session, self.d.session)
+        self.assertEqual(self.e.stats["mirrors"], 3)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_mirror_rejects_edited_tokens_and_rebuilds_after_failed_delta(self):
+        self.enable_mirror()
+        prompt = list(range(600))
+        answer = self.run_one(prompt)
+        self.e._join_mirror()
+        self.d.fail_restore = SessionRefused("invalid", "stale parent", False)
+        follow = prompt + answer + list(range(40))
+        self.run_one(follow)
+        self.e._join_mirror()
+        self.assertEqual(self.e.stats["fallbacks"], 1)
+        self.assertEqual(self.e.stats["mirror_last"]["base"], 0)
+        self.assertEqual(self.p.session, self.d.session)
+        self.d.fail_restore = None
+        self.run_one(follow[:-2] + list(range(48)))
+        self.e._join_mirror()
+        self.assertEqual(self.e.stats["continuations"], 0)
+        self.assertEqual(self.e.stats["mirror_last"]["base"], 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_mirror_does_not_block_response_and_drains_before_next_request(self):
+        self.enable_mirror()
+        started, release = threading.Event(), threading.Event()
+        session = self.p.session_file
+
+        def delayed_restore(action, path):
+            if action == "restore":
+                started.set()
+                if not release.wait(3):
+                    raise ValueError("mirror timed out")
+            return session(action, path)
+
+        self.p.session_file = delayed_restore
+        prompt = list(range(600))
+        answer = self.run_one(prompt)
+        self.assertTrue(started.wait(1))
+        self.assertTrue(self.e.split_view()["mirror_busy"])
+        original = sp.HEARTBEAT_S
+        sp.HEARTBEAT_S = 0.01
+        try:
+            second = self.e.generate(prompt + answer + [7], 3, {}, self.cancel)
+            self.assertIsNone(next(second))
+            self.assertEqual(len(self.d.log), 2)
+        finally:
+            release.set()
+            sp.HEARTBEAT_S = original
+        self.assertEqual(list(second), answer)
+        self.e._join_mirror()
+        self.assertEqual(self.p.session, self.d.session)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_mirror_failure_and_cancel_do_not_leave_a_usable_base(self):
+        self.enable_mirror()
+        self.p.fail_restore = SessionRefused("invalid", "broken ring", False)
+        self.assertEqual(self.run_one(list(range(600))), [100, 101, 102])
+        self.e._join_mirror()
+        self.assertEqual(self.e.mirrored, 0)
+        self.assertEqual(self.e.stats["mirror_failures"], 1)
+        self.p.fail_restore = None
+        self.run_one(list(range(20)))
+        self.e._join_mirror()
+        self.assertGreater(self.e.mirrored, 0)
+        stream = self.e.generate(self.e.held + [0], 3, {}, self.cancel)
+        next(stream)
+        self.cancel.set()
+        stream.close()
+        self.assertEqual(self.e.mirrored, 0)
+        self.assertIsNone(self.e.mirror_thread)
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_pipeline_close_drains_both_stages_and_removes_the_attempt(self):
         self.e.pipeline = (16, 256)
