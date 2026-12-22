@@ -94,6 +94,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/dflash2.hpp"
 #if defined(__linux__)
 #include "strata/core/draft_worker.hpp"
+#include "strata/core/pd_pipeline.hpp"
 #include "strata/core/pd_ring.hpp"
 #endif
 #include "strata/core/serve_stop_bound.hpp"
@@ -12086,6 +12087,10 @@ int main(int argc, char **argv) try {
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
+#if defined(__linux__)
+            std::string req_pipeline;
+            strata::core::pd_pipeline::Plan pipeline;
+#endif
             int req_ckpt = 1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
@@ -12107,6 +12112,12 @@ int main(int argc, char **argv) try {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+#if defined(__linux__)
+                    else if (key == "pdpipe") {
+                        req_pipeline = tok.substr(eq + 1);
+                        req_ckpt = 0;
+                    }
+#endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
@@ -12156,11 +12167,28 @@ int main(int argc, char **argv) try {
             }
             std::vector<int64_t> ids;
             std::string pe;
-            if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
+            bool prefill_only = false;
+#if defined(__linux__)
+            prefill_only = !req_pipeline.empty() && max_new == 0;
+#endif
+            if ((max_new < 1 && !prefill_only) || endp == nullptr || (geni && emb_path.empty()) || !parse_i64_list(endp, ids, pe)) {
                 std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+#if defined(__linux__)
+            if (!req_pipeline.empty()) {
+                if (!pipeline.parse(req_pipeline) || max_new != 0 || n < 2 || geni || o.batch > 0 ||
+                    multi_gpu || !stages.empty() || o.conversation_cache_mib != 0 || !o.prompt_cache ||
+                    !use_df2 || use_mtp || !o.draft_tap_block || o.vision || hip_socket) {
+                    std::printf("ERR unsupported pipeline request or engine configuration\n");
+                    continue;
+                }
+                // A split read is cold. No checkpoint may name a partially written layer range.
+                live_ok = false;
+                checks.clear();
+            }
+#endif
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (o.max_context < 8 || n < 0 || max_new < 0 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
@@ -13124,6 +13152,48 @@ int main(int argc, char **argv) try {
             // far is copied into <slot> (this admission's own, or a free one the server reserved for a solo request),
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
+#if defined(__linux__)
+            if (!req_pipeline.empty()) {
+                err.clear();
+                const int64_t want = std::min<int64_t>(pipeline.chunk, n - 1);
+                bool ok = false;
+                try {
+                    strata::core::PdRing::check(df2);
+                    strata::core::SessionFileIdentity identity;
+                    if (resume == 0 && session_identity(identity, err, {}, true) && lend(want, err)) {
+                        b60_layouts.packed(false);
+                        ok = strata::core::pd_pipeline::run<false>(pipeline, identity, ss, g, sp, ids,
+                                                                    want_cvec, stop_req, nullptr, err);
+                    }
+                } catch (const std::exception& ex) {
+                    err = ex.what();
+                }
+                b60_layouts.packed(true);
+                std::string refill_err;
+                if (!refill(refill_err)) {
+                    std::printf("ERR pipeline refill failed: %s\n", refill_err.c_str());
+                    return 1;
+                }
+                checks.clear();
+                live_ok = false;
+                if (!ok && !stop_req.load()) {
+                    std::printf("ERR pipeline: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (ok) {
+                    live.assign(ids.begin(), ids.end() - 1);
+                    live_imgs.clear();
+                    cvec_cached = want_cvec;
+                    live_ok = true;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                std::printf("DONE 0 %lld %.1f 0 %s 0 0 0 0 0 0 0 0 %lld 0\n", (long long)n, ms,
+                            ok ? "prefill" : "cancel", (long long)(ok ? n - 1 : 0));
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // (a layer split reads its stages as a pipeline over one run's chunks: in pieces only beside slots)
                 if (o.batch <= 0 || piped || (!stages.empty() && !batch_on())) {

@@ -3558,7 +3558,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const auto tap_style = tap_block_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
     tap_local_ = core::tap_plan::stage_layers(tap_layers_, tap_style, (int) stage_lb_,
                                               (int) (stage_le_ < 0 ? g.n_layers : stage_le_), (int) g.n_layers);
-    if (!tap_local_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
+    // A remote prefix may end before the first tap. The suffix then owns the full drafter layout.
+    if (!tap_local_.empty() && (stage_lb_ == 0 || (hand_in_ && tap_local_.size() == tap_layers_.size())) &&
+        (stage_le_ < 0 || stage_le_ == g.n_layers)) {
         if (tap_dev_ == nullptr) {
             tap_dev_ = sycl::malloc_device<float>((size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd, dpct::get_in_order_queue());
             if (tap_dev_ == nullptr) { err = "prefill: the DFlash2 tap staging does not fit in VRAM"; return false; }
@@ -3571,7 +3573,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = chunk_len(c0), p0 = pos0 + c0;
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
-        const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
+        const int64_t tap_t0 = !tap_slot.empty() ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
         const int64_t first_panel = c0 == 0 && join_first ? first_chunk : 0;

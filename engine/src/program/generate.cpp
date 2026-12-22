@@ -146,6 +146,7 @@
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #define STRATA_DRAFT_WORKER 1
 #include "strata/core/draft_worker.hpp"
+#include "strata/core/pd_pipeline.hpp"
 #include "strata/core/pd_ring.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #endif
@@ -27050,6 +27051,10 @@ int main(int argc, char** argv) {
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
+#if defined(STRATA_DRAFT_WORKER)
+            std::string req_pipeline;
+            strata::core::pd_pipeline::Plan pipeline;
+#endif
             int req_ckpt = 1;
             // prefill=1 (with max_new 0): split serving.  Read the prompt as a request would, up to the place where the first
             // verify window starts (the session holds n - 1 tokens, exactly what a next turn that continues it needs), and
@@ -27099,6 +27104,13 @@ int main(int argc, char** argv) {
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
+#endif
+#if defined(STRATA_DRAFT_WORKER)
+                    else if (key == "pdpipe") {
+                        req_pipeline = tok.substr(eq + 1);
+                        req_ckpt = 0;
+                        req_prefill_only = true;
+                    }
 #endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -27264,6 +27276,19 @@ int main(int argc, char** argv) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
             }
+#if defined(STRATA_DRAFT_WORKER)
+            if (!req_pipeline.empty()) {
+                if (!pipeline.parse(req_pipeline) || max_new != 0 || n < 2 || geni || o.batch > 0 ||
+                    multi_gpu || !stages.empty() || o.conversation_cache_mib != 0 || !o.prompt_cache ||
+                    !use_df2 || use_mtp || !o.draft_tap_block || o.vision) {
+                    std::printf("ERR unsupported pipeline request or engine configuration\n");
+                    continue;
+                }
+                // A split read is cold. No checkpoint may name a partially written layer range.
+                live_ok = false;
+                checks.clear();
+            }
+#endif
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
@@ -29988,6 +30013,43 @@ int main(int argc, char** argv) {
             };
             int64_t co_lcp_cut = -1;
             bool co_suffix_done = false;
+#if defined(STRATA_DRAFT_WORKER)
+            if (!req_pipeline.empty()) {
+                err.clear();
+                const int64_t want = std::min<int64_t>(pipeline.chunk, n - 1);
+                bool ok = false;
+                try {
+                    strata::core::PdRing::check(df2);
+                    strata::core::SessionFileIdentity identity;
+                    if (resume == 0 && session_identity(identity, err, {}, true) && lend(want, err, 0)) {
+                        auto copy = [](float* host, const float* device, size_t bytes) {
+                            return cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        };
+                        ok = strata::core::pd_pipeline::run<true>(pipeline, identity, ss, g, sp, ids,
+                                                                   want_cvec, stop_req, copy, err);
+                    }
+                } catch (const std::exception& ex) {
+                    err = ex.what();
+                }
+                std::string refill_err;
+                if (!refill(refill_err)) {
+                    std::printf("ERR pipeline refill failed: %s\n", refill_err.c_str());
+                    return 1;
+                }
+                checks.clear();
+                live_ok = false;
+                if (!ok && !stop_req.load()) {
+                    std::printf("ERR pipeline: %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+                std::printf("DONE 0 %lld %.1f 0 %s 0 0 0 0 0 0 0 0 %lld 0\n", (long long)n, ms,
+                            ok ? "prefill" : "cancel", (long long)(ok ? n - 1 : 0));
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -

@@ -36,7 +36,7 @@ import threading
 import time
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
-KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
+KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args", "pipeline"}
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
     "--layer-split": "an engine of the split runs on one card",
     "--split-device": "an engine of the split runs on one card",
@@ -80,6 +80,16 @@ def split_spec(cfg: dict) -> dict | None:
         raise SplitConfigError(f'"split_serve": prefill_gpu and decode_gpu are both card {cards[0]}; each engine needs a '
                                "card of its own")
     out = {"prefill_gpu": cards[0], "decode_gpu": cards[1]}
+    if "pipeline" in raw:
+        pipe = raw["pipeline"]
+        if "pd_prefill" not in cfg or not isinstance(pipe, dict) or set(pipe) != {"layers", "chunk"}:
+            raise SplitConfigError('pipeline needs pd_prefill and {"layers": 16, "chunk": 2048}')
+        layers, chunk = pipe["layers"], pipe["chunk"]
+        if type(layers) is not int or layers not in (4, 8, 12, 16):
+            raise SplitConfigError("pipeline layers must be 4, 8, 12 or 16 for Q4 Lite")
+        if type(chunk) is not int or not 256 <= chunk <= 8192 or chunk % 256:
+            raise SplitConfigError("pipeline chunk must be a multiple of 256 from 256 to 8192")
+        out["pipeline"] = (layers, chunk)
     n = raw.get("min_prompt_tokens", MIN_TOKENS)
     if isinstance(n, bool) or not isinstance(n, int) or n < 0:
         raise SplitConfigError(f'"split_serve": "min_prompt_tokens" must be a number of tokens (0 or more), not {n!r}')
@@ -105,6 +115,14 @@ def check_cfg(cfg: dict, spec: dict) -> None:
     if cfg.get("replicas") not in (None, False):
         raise SplitConfigError('"split_serve" and "replicas" cannot be used together: both start engines on the cards')
     args = [str(a) for a in cfg.get("args") or []] + spec["prefill_args"] + spec["decode_args"]
+    if spec.get("pipeline"):
+        from strata_control import user_args
+        args = user_args.merge(args, user_args.capture(cfg))
+        if _arg_value(args, "--conversation-cache-mib") != "0":
+            raise SplitConfigError("pipeline needs --conversation-cache-mib 0 on both engines")
+        cap = _arg_value(args, "--prefill")
+        if cap and cap.isdigit() and int(cap) < spec["pipeline"][1]:
+            raise SplitConfigError("pipeline chunk exceeds --prefill")
     for flag, why in FORBIDDEN_ARGS.items():
         if flag in args:
             raise SplitConfigError(f'"split_serve" cannot be used with {flag} in the engine arguments: {why}')
@@ -209,13 +227,14 @@ class SplitEngine:
     PROPAGATE = {"silence_s", "gpu_busy"}
 
     def __init__(self, prefill, decode, *, min_tokens: int = MIN_TOKENS, work_dir: str | None = None,
-                 arena_file: str | None = None, say=print):
+                 arena_file: str | None = None, say=print, pipeline=None):
         d = self.__dict__
         d["prefill"], d["decode"] = prefill, decode
         d["cur"] = decode                      # the engine the request is on now (progress, last)
         d["min_tokens"] = int(min_tokens)
         d["work_dir"] = work_dir or tempfile.mkdtemp(prefix="strata-split-")
         d["arena_file"] = arena_file
+        d["pipeline"] = pipeline
         d["say"] = say
         d["held"] = []                         # the tokens the decode engine's session holds (an estimate: ids + answer)
         d["seq"] = 0
@@ -377,6 +396,9 @@ class SplitEngine:
             need = n - 1
         else:
             need = (n - 1) - min(common_prefix(self.held, ids), n - 1)
+        if self.pipeline and (n - 1 <= self.pipeline[1] or n - 1 - need >= threshold):
+            # A matching long prefix is more useful than starting a new cold pipeline.
+            return False, need
         return need >= threshold and self.prefill.alive(), need
 
     def _wait(self, fn):
@@ -397,6 +419,77 @@ class SplitEngine:
         if "e" in box:
             raise box["e"]
         return box.get("r")
+
+    def _pipeline(self, ids, cancel, rec):
+        """Drive the two independent GEN streams. Drain both before another request can use either engine."""
+        from serve.server import EngineDied
+        self.__dict__["seq"] += 1
+        self.__dict__["held"] = []
+        plan = (self.seq, *self.pipeline)
+        directory = os.path.join(self.work_dir, f"pipe-{self.seq}")
+        os.mkdir(directory, 0o700)
+        failed = threading.Event()
+        errors = []
+        started = time.monotonic()
+
+        class Stop:
+            def is_set(self):
+                return failed.is_set() or cancel.is_set()
+
+        def abort():
+            failed.set()
+            # Wake a peer still waiting for the socket handshake.
+            try:
+                with open(os.path.join(directory, "failed"), "ab"):
+                    pass
+            except OSError:
+                pass  # The child also polls STOP while waiting for its peer.
+
+        def stage(engine):
+            previous = engine.last
+            try:
+                for token in engine.generate(ids, 0, {}, Stop(), prefill_only=True, pipeline=plan):
+                    if token is not None:
+                        raise ValueError("unexpected token during pipeline prefill")
+                    yield None
+                last = engine.last or {}
+                if engine.last is previous or last.get("finish") != "prefill" or last.get("prompt_read") != len(ids) - 1:
+                    raise ValueError("incomplete pipeline prefill")
+            except (EngineDied, ValueError) as error:
+                errors.append(error)
+                abort()
+
+        def produce():
+            try:
+                for _ in stage(self.prefill):
+                    pass
+            except Exception as error:
+                errors.append(error)
+                abort()
+
+        thread = threading.Thread(target=produce, daemon=True)
+        try:
+            thread.start()
+            yield from stage(self.decode)
+            thread.join()
+            if cancel.is_set():
+                return
+            if errors:
+                if not self.decode.alive():
+                    raise EngineDied(str(errors[0]))
+                self.say(f"[strata] pipeline failed ({errors[0]}), retrying on decode")
+                self.heal()
+                return
+            elapsed = (time.monotonic() - started) * 1000
+            state = os.path.getsize(os.path.join(directory, "prefix.session"))
+            residual = (len(ids) - 1) * 4 * 2048 * 4
+            rec.update(ok=True, pipeline=True, p_last=self.prefill.last, prefill_ms=elapsed,
+                       save_ms=0.0, restore_ms=0.0, bytes=state + residual, state_bytes=state)
+        finally:
+            if thread.is_alive():
+                abort()
+                thread.join()
+            shutil.rmtree(directory, ignore_errors=True)
 
     def _hand_over(self, ids, cancel, rec: dict):
         """Prefill engine reads the prompt, saves the session; the decode engine restores it.  Yields keep-alives.
@@ -466,7 +559,10 @@ class SplitEngine:
         if use:
             if not self.prefill.alive():
                 self.heal()
-            yield from self._hand_over(ids, cancel, rec)
+            if self.pipeline:
+                yield from self._pipeline(ids, cancel, rec)
+            else:
+                yield from self._hand_over(ids, cancel, rec)
             if cancel.is_set():
                 self.__dict__["held"] = []
                 return
@@ -508,6 +604,7 @@ class SplitEngine:
         D = self.decode
         last = dict(D.last or {})
         p = rec.get("p_last") or {}
+        last_reused = last.get("reused")
         if rec.get("ring_bytes"):
             self.say(f"[PD] prefill {p.get('reused')} reused, {p.get('prompt_read')} read, {p.get('prompt_ms')} ms; "
                      f"decode {last.get('reused')} reused, {last.get('prompt_read')} read, {last.get('prompt_ms')} ms")
@@ -519,8 +616,15 @@ class SplitEngine:
                     prompt_read=max(0, min(len(ids), int(p_read) + int(last.get("prompt_read") or 0))),
                     split_prefill_ms=round(rec["prefill_ms"], 1), split_save_ms=round(rec["save_ms"], 1),
                     split_restore_ms=round(rec["restore_ms"], 1), split_bytes=rec["bytes"])
+        if rec.get("pipeline"):
+            last.update(split_pipeline_layers=self.pipeline[0], split_pipeline_chunk=self.pipeline[1],
+                        split_state_bytes=rec["state_bytes"])
         D.last = last
         self.stats["last"] = {k: last[k] for k in last if k.startswith("split_")}
+        if rec.get("pipeline"):
+            self.say(f"[strata] pipeline: {len(ids) - 1} tokens in {rec['prefill_ms'] / 1000:.2f} s, "
+                     f"{rec['state_bytes'] / 2**20:.1f} MiB prefix, decode reused {last_reused} tokens")
+            return
         self.say(f"[strata] split: prompt {len(ids)} tokens read on the prefill card in {rec['prefill_ms'] / 1000:.1f} s, "
                  f"session {rec['bytes'] / 2**20:.0f} MiB saved in {rec['save_ms'] / 1000:.2f} s and restored in "
                  f"{rec['restore_ms'] / 1000:.2f} s; the decode card makes the answer")

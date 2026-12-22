@@ -109,26 +109,28 @@ struct Fd {
 };
 struct Mapping {
     float* rows = nullptr;
-    Mapping() = default;
+    const size_t bytes;
+    explicit Mapping(size_t size = capacity) : bytes(size) {}
     Mapping(const Mapping&) = delete;
     Mapping& operator=(const Mapping&) = delete;
     ~Mapping() { reset(); }
     void reset() {
-        if (rows) munmap(rows, capacity);
+        if (rows) munmap(rows, bytes);
         rows = nullptr;
     }
     bool map(int fd, int prot) {
         reset();
-        void* ptr = mmap(nullptr, capacity, prot, MAP_SHARED, fd, 0);
+        void* ptr = mmap(nullptr, bytes, prot, MAP_SHARED, fd, 0);
         if (ptr == MAP_FAILED) return false;
         rows = static_cast<float*>(ptr);
         return true;
     }
 };
 constexpr int required_seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
-inline bool send_hello(int socket, Hello hello, Mapping& mapping) {
-    Fd fd(memfd_create("strata-dflash2", MFD_CLOEXEC | MFD_ALLOW_SEALING));
-    if (fd.value < 0 || ftruncate(fd.value, capacity) ||
+template<class Header>
+inline bool send_buffer(int socket, Header hello, Mapping& mapping, const char* name) {
+    Fd fd(memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (fd.value < 0 || ftruncate(fd.value, mapping.bytes) ||
         fcntl(fd.value, F_ADD_SEALS, required_seals) || !mapping.map(fd.value, PROT_READ | PROT_WRITE))
         return false;
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -145,7 +147,8 @@ inline bool send_hello(int socket, Hello hello, Mapping& mapping) {
     std::memcpy(CMSG_DATA(c), &fd.value, sizeof(int));
     return sendmsg(socket, &msg, MSG_NOSIGNAL) == sizeof(hello);
 }
-inline bool accept_hello(int socket, Hello& hello, Mapping& mapping) {
+template<class Header>
+inline bool accept_buffer(int socket, Header& hello, Mapping& mapping) {
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
     iovec vec{&hello, sizeof(hello)};
     msghdr msg{};
@@ -165,6 +168,12 @@ inline bool accept_hello(int socket, Hello& hello, Mapping& mapping) {
     struct stat st{};
     return count == 1 && n == sizeof(hello) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
            fcntl(fd.value, F_GET_SEALS) == required_seals && !fstat(fd.value, &st) &&
-           st.st_size == capacity && mapping.map(fd.value, PROT_READ);
+           size_t(st.st_size) == mapping.bytes && mapping.map(fd.value, PROT_READ);
+}
+inline bool send_hello(int socket, Hello hello, Mapping& mapping) {
+    return send_buffer(socket, hello, mapping, "strata-dflash2");
+}
+inline bool accept_hello(int socket, Hello& hello, Mapping& mapping) {
+    return accept_buffer(socket, hello, mapping);
 }
 }  // namespace strata::draft_ipc

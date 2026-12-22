@@ -340,6 +340,28 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+    /// One external stage on a full-model session. Restore the normal prompt path even on cancellation.
+    bool run_stage(const int64_t* tokens, int64_t n, int64_t pos, int64_t begin, int64_t end,
+                   const float* input, std::string& err) {
+        if (next_ || stage_lb_ != 0 || hand_in_ || n > chunk() || (begin != 0) != (input != nullptr)) {
+            err = "prefill: incompatible external stage";
+            return false;
+        }
+        struct Restore {
+            Prefill& path;
+            int64_t end;
+            ~Restore() {
+                path.stage_lb_ = 0;
+                path.stage_le_ = end;
+                path.hand_in_ = nullptr;
+            }
+        } restore{*this, stage_le_};
+        stage_lb_ = begin;
+        stage_le_ = end;
+        hand_in_ = input;
+        return run(tokens, n, pos, err);
+    }
+
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
     /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of

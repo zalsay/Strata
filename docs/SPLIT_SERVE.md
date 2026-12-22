@@ -120,6 +120,49 @@ The server creates a private directory in `/dev/shm` for both processes. The HIP
 The server removes both files after the transfer. Check `split_serve.handed_over` and `split_serve.fallbacks` in
 `/metrics` after a long prompt. A refused handover makes the SYCL engine read the full prompt.
 
+### Overlap HIP and SYCL prompt chunks (Q4 Lite, opt-in)
+
+For the configuration above, insert these lines before writing `pd.json` to use both cards during a cold
+prompt read. Both engines need the pipeline build, matching KV settings and a single full-model session.
+
+```python
+for cfg in (hip, sycl):
+    args = cfg["user_args"]
+    args[args.index("--prefill") + 1] = "4096"
+    args += ["--conversation-cache-mib", "0"]
+    cfg["env"]["STRATA_KV_AUTO_RESIDENT"] = "0"
+sycl["split_serve"].update(min_prompt_tokens=4096, pipeline={"layers": 16, "chunk": 4096})
+
+# On the 780M, keep pageable transfers out of KFD userptr mappings.
+hip["env"].update(HSA_USERPTR_FOR_PAGED_MEM="0", GPU_PINNED_MIN_XFER_SIZE="1048576")
+```
+
+The 780M can keep just the prefix experts resident. For the 16-layer example, generate a separate
+profile from the checkout root and apply it to the HIP role before writing the combined configuration.
+
+```python
+from terminal.tools import make_profile
+
+make_profile.N_LAYER = 40
+prefix = Path("hip-first16.bin").resolve()
+pairs = [(layer, expert) for expert in range(256) for layer in range(16)]
+make_profile.write_profile(prefix, pairs, n_expert=256)
+hip["user_args"] += ["--expert-profile", str(prefix), "--expert-cache", "4096",
+                     "--no-prefill-borrow", "--adapt-swaps", "0"]
+hip["env"]["STRATA_PREFILL_CPU_SHARE"] = "0"
+```
+
+HIP reads layers 0–15 of the next chunk while SYCL finishes layers 16–39 of the preceding one. Each stage
+advances its own causal state. Two shared buffers hold all four FP32 residual streams, using 256 MiB at a
+chunk size of 4096. SYCL collects the five DFlash2 taps locally. After the last chunk it checks and imports
+only the HIP layers' KV and recurrent state, then decodes on all 40 layers. Short requests and continuations
+with a long matching prefix stay on SYCL.
+
+Choose 4, 8, 12 or 16 HIP layers and a chunk size in multiples of 256 up to 8192, within both engines'
+prefill capacity. Check both engine logs for `PD pipeline` timings and the server log for the number of
+tokens reused at decode. The reported prompt time includes the final state transfer. Remove `pipeline`
+to return to the sequential handover.
+
 ## When it helps
 
 Prefill needs matrix units and compute. Decode is limited by memory bandwidth and by how much of the model sits in VRAM. If one

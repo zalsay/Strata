@@ -37,6 +37,21 @@ class Config(unittest.TestCase):
         with self.assertRaises(SplitConfigError):
             split_spec(cfg)
 
+    def test_pipeline_requires_a_compatible_stage_layout(self):
+        cfg = {"backend": "sycl", "args": ["--prefill", 2048, "--conversation-cache-mib", 0],
+               "pd_prefill": {"backend": "hip", "exe": "prefill", "args": ["--prefill", "auto"]},
+               "split_serve": {"prefill_gpu": 0, "decode_gpu": 0, "shared_arena": False,
+                               "pipeline": {"layers": 16, "chunk": 2048}}}
+        spec = split_spec(cfg)
+        self.assertEqual(spec["pipeline"], (16, 2048))
+        check_cfg(cfg, spec)
+        with self.assertRaises(SplitConfigError):
+            check_cfg(cfg["pd_prefill"], spec)
+        for layers, chunk in ((20, 2048), (0, 4096), (16, 129), (16, 0), (8, 4096)):
+            cfg["split_serve"]["pipeline"] = {"layers": layers, "chunk": chunk}
+            with self.assertRaises(SplitConfigError):
+                check_cfg(cfg, split_spec(cfg))
+
     def test_mistakes_are_said(self):
         bad = [{"split_serve": 1}, {"split_serve": {"prefill_gpu": 0}}, {"split_serve": {"prefill_gpu": 1, "decode_gpu": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": -1}}, {"split_serve": {"prefill_gpu": True, "decode_gpu": 1}},
@@ -124,7 +139,7 @@ class FakeEngine:
     def close(self):
         self.up = False
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, pipeline=None):
         if not self.up:
             raise EngineDied("down")
         if prefill_only:
@@ -135,6 +150,8 @@ class FakeEngine:
             self.session = list(ids[:-1])
             self.last = {"generated": 0, "prompt_tokens": len(ids), "prompt_ms": 1000.0, "decode_ms": 0.0,
                          "finish": "length", "reused": have, "prompt_read": len(ids) - have}
+            if pipeline:
+                self.last.update(finish="prefill", prompt_read=len(ids) - 1)
             yield None
             return
         have = common_prefix(self.session, ids[:-1])
@@ -217,6 +234,67 @@ class Handover(unittest.TestCase):
         self.p.session_file = cancel_after_save
         self.assertEqual(self.run_one(list(range(500))), [])
         self.assertEqual(self.d.session, [])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_pipeline_drains_both_engines_and_keeps_the_live_suffix(self):
+        self.e.pipeline = (16, 256)
+        started = threading.Barrier(2, timeout=2)
+        generate = self.p.generate
+        decode = self.d.generate
+
+        def producer(*args, **kw):
+            started.wait()
+            path = os.path.join(self.dir, "pipe-1", "prefix.session")
+            with open(path, "wb") as f:
+                f.write(b"prefix")
+            yield from generate(*args, **kw)
+
+        def consumer(*args, **kw):
+            if kw.get("pipeline"):
+                started.wait()
+            yield from decode(*args, **kw)
+
+        self.p.generate, self.d.generate = producer, consumer
+        ids = list(range(600))
+        out = self.run_one(ids)
+        self.assertEqual(self.d.log, [("prefill", 600), ("generate", 600, 599)])
+        self.assertEqual(self.e.last["prompt_read"], 600)
+        self.assertEqual(self.e.last["split_state_bytes"], 6)
+        self.assertEqual(os.listdir(self.dir), [])
+        self.run_one(ids + out + list(range(321)))
+        self.assertEqual(len(self.p.log), 1)
+
+    def test_pipeline_close_drains_both_stages_and_removes_the_attempt(self):
+        self.e.pipeline = (16, 256)
+        ready = threading.Event()
+        stopped = threading.Event()
+
+        def waiting(ids, max_new, sampling, cancel, **kw):
+            ready.set()
+            try:
+                while not cancel.is_set():
+                    stopped.wait(0.01)
+                    yield None
+            finally:
+                stopped.set()
+
+        self.p.generate = waiting
+        gen = self.e.generate(list(range(600)), 2, {}, self.cancel)
+        self.assertIsNone(next(gen))
+        self.assertTrue(ready.wait(2))
+        gen.close()
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(self.cancel.is_set())
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(self.e.held, [])
+        self.assertEqual(self.e.stats["handed_over"], 0)
+
+    def test_pipeline_refusal_cleans_up_and_retries_on_decode(self):
+        self.e.pipeline = (16, 256)
+        self.d.fail_prefill = ValueError("bad state")
+        self.assertEqual(self.run_one(list(range(600))), [100, 101, 102])
+        self.assertEqual(self.e.stats["fallbacks"], 1)
+        self.assertEqual(self.d.log, [("generate", 600, 0)])
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_a_short_prompt_stays_on_the_decode_engine(self):
