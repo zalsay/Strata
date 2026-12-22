@@ -180,7 +180,7 @@ bool qsa_tla_device_supported(void* stream) {
     return queue->get_backend() == sycl::backend::ext_oneapi_level_zero &&
            strata::intel_gpu_gen(device) == strata::IntelGpuGen::Battlemage &&
            !strata::intel_gpu_xe3(device) &&
-           !device.has(sycl::aspect::ext_oneapi_is_integrated_gpu);
+           !strata::intel_gpu_integrated(device);
 }
 
 bool qsa_tla_prepare_q(const float* q_full, const float* w, float* q, int64_t nq, int64_t pos, float eps,

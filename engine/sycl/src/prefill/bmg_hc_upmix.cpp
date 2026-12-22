@@ -34,7 +34,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* residual,
     const auto device = q->get_device();
     if (!qwen4_bmg::hc() || T < 512 || T > std::numeric_limits<int>::max() / D || alternate_projection ||
         q->get_backend() != sycl::backend::ext_oneapi_level_zero || !qwen4_bmg::supported(device) ||
-        device.has(sycl::aspect::ext_oneapi_is_integrated_gpu))
+        strata::intel_gpu_integrated(device))
         return false;
 
     constexpr int Columns = 16, Workgroup = 64, TokenTiles = 4, Tokens = 8 * TokenTiles;

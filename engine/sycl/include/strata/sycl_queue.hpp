@@ -208,14 +208,18 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     return IntelGpuGen::Unknown;
 }
 
+inline bool intel_gpu_integrated(const sycl::device& d) {
+#if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER < 20260100
+    return d.get_info<sycl::info::device::host_unified_memory>();
+#else
+    return d.has(sycl::aspect::ext_oneapi_is_integrated_gpu);
+#endif
+}
+
 // #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) and integrated Xe2/Xe3 GPUs vs discrete BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
 inline bool intel_gpu_bmg_g21(const sycl::device& d) {
     if (!d.is_gpu()) return false;
-#if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER < 20260100
-    if (d.get_info<sycl::info::device::host_unified_memory>()) return true;
-#else
-    if (d.has(sycl::aspect::ext_oneapi_is_integrated_gpu)) return true;
-#endif
+    if (intel_gpu_integrated(d)) return true;
     try {
         namespace exp = sycl::ext::oneapi::experimental;
         const auto a = d.get_info<exp::info::device::architecture>();
