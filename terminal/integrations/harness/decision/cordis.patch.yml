@@ -1,0 +1,12 @@
+- insert:
+    - id: agent-decision-providers
+      name: file:///path/to/dsh-app/decision/provider-plugin.mjs
+- id: agent-decision-providers
+  config:
+    providers:
+      strata: true
+    decisionProvider: group
+    decisionModel: decision
+    backend: magpie-4b
+    localTimeoutMs: 20000
+    selectionTimeoutMs: 20000

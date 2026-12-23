@@ -201,6 +201,15 @@ token counts, bytes and time for the last successful SYCL-to-HIP transfer.
 `last.split_mirror_base` and `last.split_prefill_read` show reused and newly read
 tokens. Remove `mirror_min_tokens` to disable mirroring.
 
+The [DeepSeek Harness plugin](../terminal/integrations/harness/decision/README.md)
+marks Qwen4 Responses requests with `X-Strata-Purpose`. For `compaction`, the
+server saves the mirrored session before summarizing and restores it if the
+summary is cancelled or runs out of tokens. For `decision-warmup`, it reads
+the rebuilt history through the last message boundary and limits generation
+to one token. The first matching continuation stays on SYCL before normal
+HIP handover resumes. Check `compaction_saves`, `compaction_restores`,
+`compaction_failures` and `warmups` under `live.split_serve`.
+
 ### Reuse the Arc prompt workspace for decode experts
 
 For Q4 Lite with native GGUF weights, enable this in the SYCL configuration before writing the file.
