@@ -4,6 +4,7 @@
 """
 import http.client
 import json
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -190,6 +191,32 @@ class ContextOverflow(unittest.TestCase):
                         prepared, _, maximum = self.svc.prepare([], None, {}, budget)
                         self.assertEqual(prepared, ids)
                         self.assertEqual(maximum, 1 if budget == 1 else room)
+
+    def test_mirror_spelling_and_completion_fit_share_the_same_floor(self):
+        from serve.responses import MirrorReplay
+        from serve.test_split import ReplayTokenizer, qwen
+        previous = MirrorReplay()
+        previous.prepare(ReplayTokenizer, [8, 9], [], None, CTX)
+        previous.capture(previous.ids, [97, 98, qwen.EOS_IDS[0]])
+        previous.finish("", "ab", [], False)
+        for fit, room, cap, floor, delta in (
+            (True, 38902, 39725, 0, 1), (True, 38902, 38902, 0, 1),
+            (False, 38902, 38902, 0, 0), (False, 38902, 38901, 0, 1),
+            (True, 1024, 1024, 0, 0), (True, 1700, 1700, 1700, 0),
+            (True, 16, 16, 0, 0), (True, 16, 0, 0, 1),
+        ):
+            self.svc.fit_max_tokens = fit
+            cancel = threading.Event()
+            cancel._strata_replay = MirrorReplay()
+            ids = [8, 9, 256, qwen.EOS_IDS[0]] + [12] * (CTX - CTX_SLACK - room - 4)
+            req = {"input": [], "strata_min_completion_tokens": floor}
+            with self.subTest(fit=fit, room=room, cap=cap), \
+                    mock.patch.object(self.engine, "replay", previous, create=True), \
+                    mock.patch.object(self.svc, "tok", ReplayTokenizer), \
+                    mock.patch.object(self.svc, "encode_prompt", return_value=ids):
+                prompt, _, maximum = self.svc.prepare([], None, {}, cap, req=req, cancel=cancel)
+                self.assertEqual(len(prompt), len(ids) + delta)
+                self.assertEqual(maximum, min(cap or room, room - delta))
 
 
 if __name__ == "__main__":

@@ -245,6 +245,7 @@ class SplitEngine:
         d["pipeline"] = pipeline
         d["mirror_min_tokens"] = mirror_min_tokens
         d["mirrored"] = 0
+        d["warmed"] = False
         d["replay"] = None
         d["mirror_thread"] = None
         d["mirror_closing"] = False
@@ -258,7 +259,8 @@ class SplitEngine:
                       "save_ms": 0.0, "restore_ms": 0.0, "last": None}
 
         if mirror_min_tokens:
-            d["stats"].update(mirrors=0, mirror_failures=0, mirror_bytes=0, mirror_last=None, continuations=0)
+            d["stats"].update(mirrors=0, mirror_failures=0, mirror_bytes=0, mirror_last=None, continuations=0,
+                              compaction_saves=0, compaction_restores=0, compaction_failures=0, warmups=0)
 
     # ---- attribute plumbing
     def __getattr__(self, name):
@@ -649,11 +651,9 @@ class SplitEngine:
             self._remove_session(path)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        D = self.decode
         ids = list(ids)
         st = self.stats
         st["requests"] += 1
-        rec: dict = {}
         # The service owns one FIFO. Join the previous export before either engine
         # sees another command, even for a short prompt or a change of conversation.
         pending = self.mirror_thread
@@ -669,7 +669,63 @@ class SplitEngine:
             return
         if self.mirror_min_tokens and not self.prefill.alive():
             self.heal()
+        purpose = getattr(cancel, "_strata_purpose", None) if self.mirror_min_tokens and embeddings is None else None
+        if purpose == "compaction" and self.mirrored and self.prefill.alive():
+            yield from self._compact(ids, max_new, sampling, cancel)
+        else:
+            yield from self._generate(ids, max_new, sampling, cancel, embeddings, purpose)
+
+    def _compact(self, ids, max_new, sampling, cancel):
+        """Protect the committed pair while a summary uses the same FIFO.
+
+        A full HIP export can be loaded by SYCL even after a cold pipeline
+        has overwritten both cards. SAVE also resets the native delta parent.
+        """
+        path = self._session_path("checkpoint-")
+        tokens, replay = self.held, self.replay
+        saved = False
+        self.mirrored = 0
+        try:
+            try:
+                info = yield from self._wait(lambda: self.prefill.session_file("save", path))
+                if info["tokens"] != len(tokens):
+                    raise ValueError("checkpoint length mismatch")
+                saved = True
+                self.stats["compaction_saves"] += 1
+                self.say(f"[PD] compaction saved {len(tokens)} tokens in {info['ms']} ms")
+            except (OSError, ValueError, RuntimeError) as error:
+                self.stats["compaction_failures"] += 1
+                self.say(f"[PD] compaction checkpoint unavailable: {error}")
+                self.heal()
+            if not cancel.is_set():
+                yield from self._generate(ids, max_new, sampling, cancel, None, "compaction")
+        finally:
+            try:
+                # DSH also rejects a summary that ran out of output tokens.
+                if saved and (cancel.is_set() or not self.held or (self.decode.last or {}).get("finish") != "stop"):
+                    self.held = []
+                    self.replay = None
+                    restored = self.decode.session_file("restore", path)
+                    if restored["tokens"] != len(tokens):
+                        raise ValueError("incomplete compaction restore")
+                    self.held, self.replay = tokens, replay
+                    self.stats["compaction_restores"] += 1
+                    self.say(f"[PD] compaction restored {len(tokens)} tokens in {restored['ms']} ms")
+                    # Re-establish a shared native parent before any delta.
+                    self._start_mirror(0)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.stats["compaction_failures"] += 1
+                self.say(f"[PD] compaction restore unavailable: {error}")
+            finally:
+                self._remove_session(path)
+
+    def _generate(self, ids, max_new, sampling, cancel, embeddings, purpose):
+        D = self.decode
+        st = self.stats
+        rec: dict = {}
         base = self.mirrored
+        warmed = self.warmed
+        self.warmed = False
         self.mirrored = 0
         self.replay = None
         replay = getattr(cancel, "_strata_replay", None)
@@ -679,7 +735,12 @@ class SplitEngine:
         if base:
             if replay is not None and replay.correction:
                 self.say(f"[PD] replay {replay.correction}: exact mirror {base}, {len(ids) - base} new tokens")
-            use = len(ids) - 1 - base >= self.mirror_min_tokens
+            # The first continuation after a cache fill can abort rocBLAS on
+            # gfx1103 even for an aligned batch. Finish it on the live SYCL
+            # session, then mirror that answer for normal HIP continuations.
+            use = not warmed and len(ids) - 1 - base >= self.mirror_min_tokens
+            if warmed:
+                self.say(f"[PD] warmup hit: {base} reused, {len(ids) - base} new on SYCL")
         else:
             use = embeddings is None and self.wants_handover(ids)[0]
         if not use:
@@ -727,7 +788,7 @@ class SplitEngine:
             if D.last is not previous and D.last:
                 if not cancel.is_set() and D.last.get("finish") != "nonfinite":
                     self.__dict__["held"] = ids + produced
-                sync = (self.mirror_min_tokens and self.held and embeddings is None and
+                sync = (self.mirror_min_tokens and self.held and embeddings is None and purpose != "compaction" and
                         D.last.get("finish") in ("stop", "length"))
                 if base and D.last.get("reused") != base:
                     base = 0
@@ -736,6 +797,10 @@ class SplitEngine:
                 elif self.mirror_min_tokens:
                     st["last"] = None
                 if sync:
+                    if purpose == "decision-warmup":
+                        self.warmed = True
+                        st["warmups"] += 1
+                        self.say(f"[PD] warmed {len(ids)} prompt tokens")
                     if replay is not None and replay.capture(ids, produced):
                         self.replay = replay
                     self._start_mirror(base)

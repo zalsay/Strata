@@ -425,6 +425,102 @@ class Handover(unittest.TestCase):
         self.assertEqual(self.e.stats["mirror_last"]["base"], 0)
         self.assertEqual(os.listdir(self.dir), [])
 
+    def test_cancelled_summary_restores_both_cards_and_replay_before_continuation(self):
+        self.enable_mirror()
+        prompt = list(range(900))
+        answer = self.run_one(prompt)
+        self.e._join_mirror()
+        committed = self.e.held
+        replay = self.e.replay = MirrorReplay()
+        self.cancel._strata_purpose = "compaction"
+        stream = self.e.generate(prompt[:550] + [321], 3, {}, self.cancel)
+        self.assertIsNone(next(stream))  # pipeline has overwritten the old prompt
+        self.cancel.set()
+        stream.close()
+        self.e._join_mirror()
+        self.assertEqual(self.e.stats["compaction_restores"], 1)
+        self.assertEqual(self.p.session, committed)
+        self.assertEqual(self.d.session, committed)
+        self.assertIs(self.e.replay, replay)
+        self.cancel = threading.Event()
+        self.run_one(prompt + answer + list(range(40)))
+        self.e._join_mirror()
+        self.assertEqual(self.e.last["split_mirror_base"], len(committed))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_completed_summary_drops_backup_and_warms_only_rebuilt_prefix(self):
+        self.enable_mirror()
+        self.run_one(list(range(900)))
+        self.cancel._strata_purpose = "compaction"
+        generate = self.d.generate
+
+        def done(*args, **kwargs):
+            yield from generate(*args, **kwargs)
+            self.d.last["finish"] = "stop"
+
+        self.d.generate = done
+        self.run_one(list(range(550)) + [321])
+        self.assertEqual(self.e.stats["compaction_saves"], 1)
+        self.assertEqual(self.e.stats["compaction_restores"], 0)
+        self.assertEqual(self.e.mirrored, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+        self.cancel._strata_purpose = "decision-warmup"
+        prefix = list(range(400, 970))
+        self.run_one(prefix, max_new=1)
+        self.e._join_mirror()
+        self.assertEqual(self.e.stats["warmups"], 1)
+        self.assertEqual(self.e.held, prefix)
+        self.assertEqual(self.p.session, self.d.session)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_truncated_summary_restores_the_committed_mirror(self):
+        self.enable_mirror()
+        self.run_one(list(range(900)))
+        self.e._join_mirror()
+        committed = self.e.held
+        self.cancel._strata_purpose = "compaction"
+        self.run_one(list(range(550)), max_new=1)
+        self.e._join_mirror()
+        self.assertEqual(self.e.stats["compaction_restores"], 1)
+        self.assertEqual(self.p.session, committed)
+        self.assertEqual(self.d.session, committed)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_warmed_prefix_continues_once_on_decode_then_resumes_mirror_handover(self):
+        self.enable_mirror()
+        self.cancel._strata_purpose = "decision-warmup"
+        prefix = list(range(600))
+        self.run_one(prefix, max_new=1)
+        self.cancel = threading.Event()
+        follow = prefix + list(range(891))
+        answer = self.run_one(follow)
+        self.e._join_mirror()
+        self.assertEqual(self.e.last["reused"], len(prefix))
+        self.assertNotIn("split_prefill_read", self.e.last)
+        self.assertEqual(self.e.last["prompt_read"], 891)
+        self.assertEqual(self.d.log[-1], ("generate", len(follow), len(prefix)))
+        self.assertEqual(self.d.session, follow + answer[:-1])
+        self.assertEqual(self.p.session, self.d.session)
+        self.run_one(follow + answer + list(range(890)))
+        self.e._join_mirror()
+        self.assertEqual(self.e.last["split_prefill_read"], 890)
+        self.assertEqual(self.p.session, self.d.session)
+
+    def test_failed_summary_restore_discards_stale_state(self):
+        self.enable_mirror()
+        self.run_one(list(range(900)))
+        self.cancel._strata_purpose = "compaction"
+        stream = self.e.generate(list(range(550)), 3, {}, self.cancel)
+        next(t for t in stream if t is not None)
+        self.d.fail_restore = SessionRefused("invalid", "broken checkpoint", False)
+        self.cancel.set()
+        stream.close()
+        self.assertEqual(self.e.stats["compaction_failures"], 1)
+        self.assertEqual(self.e.held, [])
+        self.assertIsNone(self.e.replay)
+        self.assertEqual(self.e.mirrored, 0)
+        self.assertEqual(os.listdir(self.dir), [])
+
     def test_corrected_ids_resume_the_committed_mirror_and_cancel_drops_replay(self):
         self.enable_mirror()
         original = self.d.generate

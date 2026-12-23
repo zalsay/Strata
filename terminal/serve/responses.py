@@ -306,7 +306,7 @@ class MirrorReplay:
         if not self.correction and previous.ids is previous.canonical:
             return ids
         # Carry the mapping through later turns without chaining old requests.
-        # A different token count must never displace requested answer space.
+        # Respect the answer space reserved by the service's fitting policy.
         # If this reply was edited, preserve only earlier verified turns.
         prefix = previous.ids
         if self.correction:

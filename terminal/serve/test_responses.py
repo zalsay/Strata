@@ -515,6 +515,27 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_only_a_split_warmup_ends_at_the_last_message_boundary(self):
+        from serve.qwen4_dialect import EOS_IDS
+        self.svc.family = "qwen4"
+        self.engine.mirror_min_tokens = 512
+        self.engine.replay = None
+        self.tok.token_types = [1]
+        prompt = [7, EOS_IDS[0], 10, 15, EOS_IDS[0], 10, 17, 18]
+        seen = []
+
+        def run(ids, thinking, tools, maximum, sampling, cancel, force):
+            seen.append((ids, maximum, getattr(cancel, "_strata_purpose", None)))
+            yield "done", {"finish": "stop", "completion_tokens": 1}
+
+        with mock.patch.object(self.svc, "encode_prompt", return_value=prompt), \
+                mock.patch.object(self.svc, "run", side_effect=run):
+            for purpose in ("decision-warmup", "compaction", "other"):
+                code, r = self.post({"input": "hi", "max_output_tokens": 16}, headers={"X-Strata-Purpose": purpose})
+                self.assertEqual(code, 200)
+                self.assertEqual(r["status"], "incomplete" if purpose == "decision-warmup" else "completed")
+        self.assertEqual(seen, [(prompt[:6], 1, "decision-warmup"), (prompt, 16, "compaction"), (prompt, 16, None)])
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
         self.assertEqual(code, 200)

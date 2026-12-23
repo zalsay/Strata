@@ -6871,9 +6871,18 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            floor = fit_floor(ctx)
+            req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
+            if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
+                floor = max(floor, min(req_floor, max(floor, ctx // 4)))
             replay = getattr(cancel, "_strata_replay", None)
             if replay is not None:
-                limit = ctx - CTX_SLACK - max(1, max_new or 0)
+                # With automatic fitting, price the verified history first.
+                # Keep the exact requested cap for strict or small completions.
+                reserve = max(1, max_new or 0)
+                if self.fit_max_tokens:
+                    reserve = min(reserve, floor)
+                limit = ctx - CTX_SLACK - reserve
                 ids = replay.prepare(self.tok, ids, req["input"], self.engine.replay, limit)
             room = ctx - CTX_SLACK - len(ids)
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
@@ -6886,10 +6895,6 @@ class Service:
                                           f"({ctx}); requests are never truncated", prompt=len(ids), context=ctx)
                 max_new = room
             elif max_new > room:
-                floor = fit_floor(ctx)
-                req_floor = req.get("strata_min_completion_tokens") if isinstance(req, dict) else None
-                if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
-                    floor = max(floor, min(req_floor, max(floor, ctx // 4)))
                 if self.fit_max_tokens and room < floor:
                     # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                     # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
@@ -10008,6 +10013,11 @@ def make_handler(svc: Service):
                     elif kind == "done":
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
+                    # A one-token cache fill can immediately sample EOS. Report
+                    # the exhausted warmup budget so clients do not retry it as
+                    # an empty completed answer.
+                    if getattr(cancel, "_strata_purpose", None) == "decision-warmup" and done["finish"] == "stop":
+                        done = {**done, "finish": "length"}
                     yield from asm.finish(done, check)
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
@@ -10139,7 +10149,11 @@ def make_handler(svc: Service):
             if (cancel is not None and svc.family == "qwen4" and getattr(svc.engine, "mirror_min_tokens", None)
                     and getattr(svc.tok, "token_types", None) and not force and validator is None and not req.get("stop")
                     and req.get("strata_prefix") is None and not images_of(messages)):
-                cancel._strata_replay = responses_api.MirrorReplay(getattr(cancel, "_strata_key", None))
+                purpose = self.headers.get("X-Strata-Purpose")
+                if purpose in ("compaction", "decision-warmup"):
+                    cancel._strata_purpose = purpose
+                else:
+                    cancel._strata_replay = responses_api.MirrorReplay(getattr(cancel, "_strata_key", None))
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
@@ -10157,6 +10171,14 @@ def make_handler(svc: Service):
                     from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
+            if getattr(cancel, "_strata_purpose", None) == "decision-warmup":
+                # Leave the next role open. A new user/tool result may follow
+                # the checkpoint instead of the template's assistant stub.
+                end = qwen4_dialect.EOS_IDS[0]
+                if end in ids:
+                    boundary = len(ids) - ids[::-1].index(end)
+                    ids = ids[:boundary + 1]   # GEN reserves the last token
+                max_new = 1
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
             # conversation where the search answered; after the prompt is made (so its start, and the conversation
