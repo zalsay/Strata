@@ -549,8 +549,10 @@ int main() {
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // unconfigured discrete (discrete RDNA3 is tested in gfx11_extra_test)
         apply_arch_defaults("gfx1103", false);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // a mixed box (iGPU + dGPU)
+        unset("STRATA_GFX12_WMMA_DEFAULTS");
         apply_arch_defaults("gfx1201", false);
-        CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
+        CHECK(std::getenv("STRATA_PF_FUSED") != nullptr && std::string(std::getenv("STRATA_PF_FUSED")) == "1");
+        unset("STRATA_PF_FUSED");  // RDNA4 has its own fused default. Test the next iGPU independently.
         apply_arch_defaults("gfx1152", true);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
         apply_arch_defaults("gfx1103", true);
