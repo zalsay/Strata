@@ -177,6 +177,7 @@ bool run_window_experts(State& m, const kernels::cpu::ExpertLayout& lay, int64_t
                 int sl = ring_next;
                 ring_next = (ring_next + 1) % stage_slots();
                 entry.slots[entry.misses++] = sl;
+                if (m.borrowed) m.pp_tracker.note_stg_slot(sl);
                 auto copy_done = m.stage_live[sl]
                                   ? m.copy->memcpy(m.stage_dev[sl], base, lay.blob_bytes(l), *m.used[m.used_of[sl]])
                                   : m.copy->memcpy(m.stage_dev[sl], base, lay.blob_bytes(l));

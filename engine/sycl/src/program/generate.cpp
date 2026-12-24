@@ -15164,6 +15164,7 @@ int main(int argc, char **argv) try {
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
+    int32_t borrowed_first = -1;
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
     if (o.prefill_chunk > 0 && n_prompt > 1) {
         void* borrow = nullptr;
@@ -15187,6 +15188,7 @@ int main(int argc, char **argv) try {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             if (k > 0) {   // the lent slots are refilled after the prompt
                 const int32_t first = (int32_t) (xcache.slots() - k);
+                borrowed_first = first;
                 // the elastic K/V first: its hot experts move into slots of the loan, which are refilled after it
                 kvg_started = true;
                 kvg_start(first);
@@ -15250,7 +15252,16 @@ int main(int argc, char **argv) try {
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
             size_t queued = 0;
+            size_t untouched = 0;
+            const uint64_t borrowed_base = borrowed_first >= 0 ? xcache.slot_offset(borrowed_first) : 0;
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                if (borrowed_first >= 0 &&
+                    !prefill.borrow_slot_touched(xcache.slot_offset(slot) - borrowed_base,
+                                                 xcache.slot_offset(slot + 1) - borrowed_base)) {
+                    host_res[(size_t) i] = slot;
+                    ++untouched;
+                    continue;
+                }
 #if defined(STRATA_HAVE_Q4S)
                 const int64_t rl = i / g.n_expert, re = i % g.n_expert;
                 strata::core::BlobPart parts[4];
@@ -15304,8 +15315,10 @@ int main(int argc, char **argv) try {
                 srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
             res_put(d_res);
-            std::fprintf(stderr, "strata generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
+            std::fprintf(stderr, "strata generate: %zu lent slots refilled in %.1f ms\n", lent.size() - untouched,
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+            if (untouched > 0)
+                std::fprintf(stderr, "strata generate: %zu borrowed slots were untouched by prefill\n", untouched);
         }
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         prefill_ms += prefill_batched_ms;
